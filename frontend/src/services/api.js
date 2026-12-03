@@ -1,4 +1,5 @@
-export const API_BASE = (import.meta.env.VITE_API_BASE || "http://localhost:8000").replace(/\/$/, "");
+const defaultApiBase = typeof window === "undefined" ? "http://localhost:8000" : window.location.origin;
+export const API_BASE = (import.meta.env.VITE_API_BASE || defaultApiBase).replace(/\/$/, "");
 
 export const GROUNDS = Array.from({ length: 26 }, (_, index) => {
   const letter = String.fromCharCode(65 + index);
@@ -117,6 +118,8 @@ export async function startUploadedReviewJob(payload) {
 }
 
 export async function saveUmpireDecision(reviewId, payload) {
+  // Camera clips are trimmed in-browser and logged in the active session; no server review record exists for these local clip IDs.
+  if (reviewId.startsWith("clip_")) return { review_id: reviewId, ...payload };
   try {
     const res = await fetch(`${API_BASE}/api/reviews/${reviewId}/decision`, {
       method: "POST",

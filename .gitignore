@@ -35,3 +35,14 @@ venv/
 
 # Generated review clips and runtime data
 backend/storage/
+
+# Office Wi-Fi HTTPS development certificate and process markers
+frontend/certs/*.pfx
+frontend/certs/*.cer
+frontend/certs/*.pass
+frontend/.office-*.pid
+backend/.office-*.pid
+
+# Licensed source animation is local-only; processed loader assets may be committed.
+frontend/public/media/batsman-source.mp4
+frontend/public/media/batsman-source.mov

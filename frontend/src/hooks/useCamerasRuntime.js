@@ -1,48 +1,47 @@
 import { useEffect, useRef, useState } from "react";
 import { useCameraSettings } from "./useCameras";
 
-function extractPlayableClip(chunks, durationSec, recordedDurationSec) {
-  if (recordedDurationSec < durationSec) throw new Error(`Keep recording until the buffer reaches ${durationSec} seconds.`);
-  return new Blob(chunks, { type: chunks[0]?.type || "video/webm" });
+function getVideoDuration(blob, fallbackDuration) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const video = document.createElement("video");
+    video.preload = "metadata";
+    video.onloadedmetadata = () => {
+      const duration = video.duration;
+      URL.revokeObjectURL(url);
+      video.remove();
+      // The recording wall clock can outlast the decodable WebM timeline. Never extend
+      // trim handles beyond media the browser can actually seek and play.
+      if (Number.isFinite(duration) && duration > 0) resolve(duration);
+      else if (Number.isFinite(fallbackDuration) && fallbackDuration > 0) resolve(fallbackDuration);
+      else reject(new Error("The camera recording has no playable video."));
+    };
+    video.onerror = () => {
+      URL.revokeObjectURL(url);
+      video.remove();
+      reject(new Error("The camera recording could not be opened for trimming."));
+    };
+    video.src = url;
+  });
 }
 
-function parseTimestamp(value) {
-  const parts = value.trim().split(":").map(Number);
-  if (parts.length < 2 || parts.length > 3 || parts.some((part) => !Number.isFinite(part) || part < 0)) return null;
-  if (parts.length === 2) return parts[1] < 60 ? parts[0] * 60 + parts[1] : null;
-  if (parts[1] >= 60 || parts[2] >= 60) return null;
-  return parts[0] * 3600 + parts[1] * 60 + parts[2];
-}
-
-function formatTimestamp(totalSeconds) {
-  const seconds = Math.max(0, Math.floor(totalSeconds));
-  const hours = String(Math.floor(seconds / 3600)).padStart(2, "0");
-  const minutes = String(Math.floor((seconds % 3600) / 60)).padStart(2, "0");
-  const remainder = String(seconds % 60).padStart(2, "0");
-  return `${hours}:${minutes}:${remainder}`;
-}
-
-export function useCameras(session, onStartReview, onOpenReview) {
+export function useCameras(session, onOpenReview) {
   const { cameras, setCameras, viewMode, setViewMode, reviewType, setReviewType, clipCameraId, setClipCameraId, deliveryNumber, setDeliveryNumber, deliveryLabel, setDeliveryLabel } = useCameraSettings(session.session_code);
   const [videoDevices, setVideoDevices] = useState([]);
   const [liveMap, setLiveMap] = useState({});
   const [recMap, setRecMap] = useState({});
-  const [chunksMap, setChunksMap] = useState({});
   const [bannerMsg, setBannerMsg] = useState("");
   const [running, setRunning] = useState(false);
-  const [sourceMode, setSourceMode] = useState("CAMERA");
-  const [youtubeUrl, setYoutubeUrl] = useState("");
-  const [youtubeStartSec, setYoutubeStartSec] = useState("00:00:00");
-  const [youtubeEndSec, setYoutubeEndSec] = useState("00:00:10");
-  const [selectedVideoFile, setSelectedVideoFile] = useState(null);
-  const [uploadStartTime, setUploadStartTime] = useState("0:00");
-  const [uploadEndTime, setUploadEndTime] = useState("0:10");
+  const [trimSource, setTrimSource] = useState(null);
+  const [localMediaFile, setLocalMediaFile] = useState(null);
+  const [clipStartSec, setClipStartSec] = useState(0);
+  const [clipEndSec, setClipEndSec] = useState(0);
 
   const cardRefs = useRef({});
   const videoRefs = useRef({});
   const streamsRef = useRef({});
   const recordersRef = useRef({});
-  const initChunksRef = useRef({});
+  const chunksRef = useRef({});
   const recordingStartedAtRef = useRef({});
   const recordedDurationRef = useRef({});
 
@@ -116,7 +115,7 @@ export function useCameras(session, onStartReview, onOpenReview) {
     const mediaDevices = navigator.mediaDevices;
     if (!window.isSecureContext || !mediaDevices?.getUserMedia) {
       setBannerMsg(
-        "Camera access is blocked because this page is not in a secure context. Open the app at http://localhost:5173 on this computer, or serve it over HTTPS to use cameras from another device."
+        "Camera access needs a secure page. Open the office HTTPS link and trust the office certificate on this device, or use localhost on the host computer."
       );
       return;
     }
@@ -140,6 +139,7 @@ export function useCameras(session, onStartReview, onOpenReview) {
       });
 
       streamsRef.current[cam.camera_id] = stream;
+      chunksRef.current[cam.camera_id] = [];
       if (videoRefs.current[cam.camera_id]) {
         videoRefs.current[cam.camera_id].srcObject = stream;
       }
@@ -175,8 +175,11 @@ export function useCameras(session, onStartReview, onOpenReview) {
       return;
     }
 
-    initChunksRef.current[cameraId] = null;
-    setChunksMap((prev) => ({ ...prev, [cameraId]: [] }));
+    chunksRef.current[cameraId] = [];
+    setLocalMediaFile(null);
+    setTrimSource(null);
+    setClipStartSec(0);
+    setClipEndSec(0);
 
     const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
       ? "video/webm;codecs=vp8"
@@ -188,16 +191,19 @@ export function useCameras(session, onStartReview, onOpenReview) {
 
     recorder.ondataavailable = (e) => {
       if (!e.data || e.data.size === 0) return;
-      if (!initChunksRef.current[cameraId]) {
-        initChunksRef.current[cameraId] = e.data;
-      }
-      setChunksMap((prev) => ({
-        ...prev,
-        [cameraId]: [...(prev[cameraId] || []), e.data],
-      }));
+      chunksRef.current[cameraId].push(e.data);
+    };
+    recorder.onstop = () => {
+      recordedDurationRef.current[cameraId] = recordingStartedAtRef.current[cameraId]
+        ? (performance.now() - recordingStartedAtRef.current[cameraId]) / 1000
+        : recordedDurationRef.current[cameraId] || 0;
+      delete recordingStartedAtRef.current[cameraId];
+      recordersRef.current[cameraId] = null;
+      setRecMap((prev) => ({ ...prev, [cameraId]: false }));
     };
 
     recordersRef.current[cameraId] = recorder;
+    // Flush regular WebM clusters while recording so a stopped capture has a complete timeline.
     recorder.start(1000);
     recordingStartedAtRef.current[cameraId] = performance.now();
     recordedDurationRef.current[cameraId] = 0;
@@ -246,14 +252,14 @@ export function useCameras(session, onStartReview, onOpenReview) {
   function finalizeRecorderAndGetChunks(cameraId) {
     return new Promise((resolve) => {
       const rec = recordersRef.current[cameraId];
-      const existing = chunksMap[cameraId] || [];
+      const existing = [...(chunksRef.current[cameraId] || [])];
 
       if (!rec || rec.state === "inactive") {
         resolve(existing);
         return;
       }
 
-      const collected = [...existing];
+      const collected = existing;
       const prevDataHandler = rec.ondataavailable;
 
       rec.ondataavailable = (e) => {
@@ -272,7 +278,7 @@ export function useCameras(session, onStartReview, onOpenReview) {
         }
         recordersRef.current[cameraId] = null;
         setRecMap((prev) => ({ ...prev, [cameraId]: false }));
-        setChunksMap((prev) => ({ ...prev, [cameraId]: collected }));
+        chunksRef.current[cameraId] = collected;
         resolve(collected);
       };
 
@@ -280,83 +286,84 @@ export function useCameras(session, onStartReview, onOpenReview) {
     });
   }
 
+  async function handleStopRecording(cameraId) {
+    if (!recordersRef.current[cameraId]) return;
+    setBannerMsg("");
+    setRunning(true);
+    try {
+      const chunks = await finalizeRecorderAndGetChunks(cameraId);
+      if (!chunks.length) throw new Error("No camera video was recorded. Start recording and try again.");
+      const blob = new Blob(chunks, { type: chunks[0]?.type || "video/webm" });
+      const duration = await getVideoDuration(blob, recordedDurationRef.current[cameraId]);
+      setClipCameraId(cameraId);
+      setTrimSource({ blob, cameraId, duration });
+      setClipStartSec(0);
+      setClipEndSec(duration);
+    } catch (err) {
+      setBannerMsg(err.message || "The camera recording could not be stopped.");
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  async function handleStopAndTrim(cameraId) {
+    setBannerMsg("");
+    setRunning(true);
+    try {
+      const chunks = recordersRef.current[cameraId]
+        ? await finalizeRecorderAndGetChunks(cameraId)
+        : [...(chunksRef.current[cameraId] || [])];
+      if (!chunks.length) throw new Error("Record the camera feed before opening its trim controls.");
+      const blob = new Blob(chunks, { type: chunks[0]?.type || "video/webm" });
+      stopCamera(cameraId);
+      const duration = await getVideoDuration(blob, recordedDurationRef.current[cameraId]);
+      setClipCameraId(cameraId);
+      setTrimSource({ blob, cameraId, duration });
+      setClipStartSec(0);
+      setClipEndSec(duration);
+    } catch (err) {
+      setBannerMsg(err.message || "The live recording could not be prepared for trimming.");
+    } finally {
+      setRunning(false);
+    }
+  }
+
   async function handleRunAnalysis() {
     setRunning(true);
     setBannerMsg("");
     try {
-      if (sourceMode === "UPLOAD") {
-        if (!selectedVideoFile) throw new Error("Choose a video file from your computer first.");
-        const startSec = parseTimestamp(uploadStartTime);
-        const endSec = parseTimestamp(uploadEndTime);
-        if (startSec == null || endSec == null || endSec <= startSec) throw new Error("Enter upload timestamps as minutes:seconds (for example 1:11), with the end after the start.");
-        const review = await onStartReview({
-          session_code: session.session_code,
-          review_type: reviewType,
-          delivery_number: deliveryNumber,
-          delivery_label: deliveryLabel.trim(),
-          videoFile: selectedVideoFile,
-          start_sec: startSec,
-          end_sec: endSec,
-        });
-        setDeliveryNumber((number) => number + 1);
-        setDeliveryLabel("");
-        onOpenReview?.(review);
-        return;
-      }
-
-      if (sourceMode === "YOUTUBE") {
-        if (!youtubeUrl.trim()) throw new Error("Add a YouTube video link first.");
-        const startSec = parseTimestamp(youtubeStartSec);
-        const endSec = parseTimestamp(youtubeEndSec);
-        if (startSec == null || endSec == null || endSec <= startSec) throw new Error("Enter timestamps as HH:MM:SS, with the end after the start.");
-        const rangeDuration = endSec - startSec;
-        if (rangeDuration < 1 || rangeDuration > 600) throw new Error("Choose a timestamp range between 1 second and 10 minutes.");
-        const review = await onStartReview({
-          session_code: session.session_code,
-          review_type: reviewType,
-          duration_sec: rangeDuration,
-          delivery_number: deliveryNumber,
-          delivery_label: deliveryLabel.trim(),
-          youtube_url: youtubeUrl.trim(),
-          start_sec: startSec,
-          end_sec: endSec,
-        });
-        setDeliveryNumber((number) => number + 1);
-        setDeliveryLabel("");
-        onOpenReview?.(review);
-        return;
-      }
-
-      const startedAt = recordingStartedAtRef.current[clipCameraId];
-      const recordedDurationSec = startedAt
-        ? (performance.now() - startedAt) / 1000
-        : recordedDurationRef.current[clipCameraId] || (chunksMap[clipCameraId] || []).length;
-      const clipDurationSec = Math.floor(recordedDurationSec);
-      if (clipDurationSec < 1) throw new Error("Record at least one second before analysis.");
-
+      if (!trimSource || trimSource.cameraId !== clipCameraId) throw new Error("Load media or stop a live camera to open its clip trimming controls.");
+      if (clipStartSec < 0 || clipEndSec <= clipStartSec || clipEndSec > trimSource.duration) throw new Error("Drag the trim points to select the clip you want.");
       const selectedCam = cameras.find((c) => c.camera_id === clipCameraId);
-      const finalChunks = await finalizeRecorderAndGetChunks(clipCameraId);
-      const clipBlob = extractPlayableClip(
-        finalChunks,
-        clipDurationSec,
-        recordedDurationSec
-      );
-
-      const review = await onStartReview({
+      const clipDurationSec = clipEndSec - clipStartSec;
+      const review = {
+        review_id: `clip_${Date.now()}`,
         session_code: session.session_code,
-        camera_id: clipCameraId,
-        camera_label: selectedCam?.label || clipCameraId,
+        camera_id: localMediaFile ? "upload" : clipCameraId,
+        camera_label: localMediaFile?.name || selectedCam?.label || clipCameraId,
         review_type: reviewType,
         duration_sec: clipDurationSec,
         delivery_id: `delivery_${deliveryNumber}`,
         delivery_number: deliveryNumber,
         delivery_label: deliveryLabel.trim(),
-        clip_start_sec: 0,
-        clipBlob,
-      });
+        clip_start_sec: clipStartSec,
+        clip_end_sec: clipEndSec,
+        clipBlob: trimSource.blob,
+        ai_suggestion: "INCONCLUSIVE",
+        confidence: null,
+        summary_reason: "Manual clip extracted. Complete the review and final umpire decision.",
+        ball_detections: "Not analyzed",
+        wide_offset: "Not analyzed",
+        batter_shift: "Not analyzed",
+      };
 
-      setDeliveryNumber((number) => number + 1);
+      const nextDeliveryNumber = deliveryNumber + 1;
+      setDeliveryNumber(nextDeliveryNumber);
       setDeliveryLabel("");
+      const settingsKey = `turf-settings:${session.session_code}`;
+      let savedSettings = { cameras, viewMode, reviewType, clipCameraId };
+      try { savedSettings = JSON.parse(localStorage.getItem(settingsKey) || "{}"); } catch { /* Reset corrupt local settings on the next state save. */ }
+      localStorage.setItem(settingsKey, JSON.stringify({ ...savedSettings, deliveryNumber: nextDeliveryNumber, deliveryLabel: "" }));
       cleanupAll();
       onOpenReview?.(review);
     } catch (err) {
@@ -364,6 +371,19 @@ export function useCameras(session, onStartReview, onOpenReview) {
     } finally {
       setRunning(false);
     }
+  }
+
+  async function handleLoadLocalMedia(file) {
+    if (!file) return;
+    setBannerMsg(""); setRunning(true);
+    try {
+      const duration = await getVideoDuration(file, 0);
+      const targetCamera = cameras[0]?.camera_id || "cam_1";
+      setClipCameraId(targetCamera); setLocalMediaFile(file);
+      setTrimSource({ blob: file, cameraId: targetCamera, duration });
+      setClipStartSec(0); setClipEndSec(duration);
+    } catch (err) { setBannerMsg(err.message || "Could not load this video."); }
+    finally { setRunning(false); }
   }
 
   const displayedCameras =
@@ -374,13 +394,11 @@ export function useCameras(session, onStartReview, onOpenReview) {
   const selectedClipCam = cameras.find((c) => c.camera_id === clipCameraId);
   return {
     cameras, setCameras, viewMode, setViewMode, reviewType, setReviewType,
-    sourceMode, setSourceMode, youtubeUrl, setYoutubeUrl, youtubeStartSec, setYoutubeStartSec,
-    youtubeEndSec, setYoutubeEndSec, selectedVideoFile, setSelectedVideoFile,
-    uploadStartTime, setUploadStartTime, uploadEndTime, setUploadEndTime,
-    formatTimestamp,
+    clipStartSec, setClipStartSec, clipEndSec, setClipEndSec,
     clipCameraId, setClipCameraId, deliveryNumber, setDeliveryNumber, deliveryLabel, setDeliveryLabel,
-    videoDevices, liveMap, recMap, chunksMap, bannerMsg, setBannerMsg, running, cardRefs, videoRefs,
+    trimSource,
+    videoDevices, liveMap, recMap, bannerMsg, setBannerMsg, running, cardRefs, videoRefs,
     refreshDevices, stopRecording, stopCamera, cleanupAll, startCamera, startRecording, toggleCameraFullscreen,
-    handleAddCamera, handleRemoveCamera, handleRunAnalysis, displayedCameras, selectedClipCam,
+    handleAddCamera, handleRemoveCamera, handleRunAnalysis, handleStopRecording, handleStopAndTrim, displayedCameras, selectedClipCam, handleLoadLocalMedia,
   };
 }

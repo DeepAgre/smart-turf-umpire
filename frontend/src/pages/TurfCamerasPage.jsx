@@ -1,28 +1,22 @@
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useCameras } from "../hooks/useCamerasRuntime";
 
-function getYouTubeVideoId(value) {
-  return value.match(/(?:v=|youtu\.be\/|shorts\/|live\/)([\w-]{11})/)?.[1] || "";
-}
-
-function parseTimestamp(value) {
-  const parts = value.trim().split(":").map(Number);
-  if ((parts.length !== 2 && parts.length !== 3) || parts.some((part) => !Number.isFinite(part) || part < 0)) return null;
-  if (parts.length === 2) return parts[1] < 60 ? parts[0] * 60 + parts[1] : null;
-  return parts[1] < 60 && parts[2] < 60 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : null;
-}
-
-export default function TurfCamerasPage({ session, onStartReview, onExit, onOpenReview }) {
+export default function TurfCamerasPage({ session, onExit, onOpenReview }) {
   const {
     cameras, setCameras, viewMode, setViewMode, reviewType, setReviewType,
     clipCameraId, setClipCameraId, deliveryNumber, deliveryLabel, setDeliveryLabel,
-    sourceMode, setSourceMode, youtubeUrl, setYoutubeUrl, youtubeStartSec, setYoutubeStartSec,
-    youtubeEndSec, setYoutubeEndSec, selectedVideoFile, setSelectedVideoFile,
-    uploadStartTime, setUploadStartTime, uploadEndTime, setUploadEndTime,
-    videoDevices, liveMap, recMap, chunksMap, bannerMsg, running, cardRefs, videoRefs,
-    stopRecording, stopCamera, cleanupAll, startCamera, startRecording, toggleCameraFullscreen,
-    handleAddCamera, handleRemoveCamera, handleRunAnalysis, displayedCameras, selectedClipCam,
-  } = useCameras(session, onStartReview, onOpenReview);
-  const youtubeVideoId = getYouTubeVideoId(youtubeUrl);
+    clipStartSec, setClipStartSec, clipEndSec, setClipEndSec,
+    trimSource,
+    videoDevices, liveMap, recMap, bannerMsg, running, cardRefs, videoRefs,
+    cleanupAll, startCamera, startRecording, stopCamera, toggleCameraFullscreen,
+    handleAddCamera, handleRemoveCamera, handleRunAnalysis, handleStopRecording, handleStopAndTrim, displayedCameras,
+    handleLoadLocalMedia,
+  } = useCameras(session, onOpenReview);
+  const trimVideoUrl = useMemo(() => trimSource ? URL.createObjectURL(trimSource.blob) : "", [trimSource]);
+  const trimVideoRef = useRef(null);
+  const [trimPlaying, setTrimPlaying] = useState(false);
+  const [trimPlayheadSec, setTrimPlayheadSec] = useState(0);
+  useEffect(() => () => { if (trimVideoUrl) URL.revokeObjectURL(trimVideoUrl); }, [trimVideoUrl]);
   return (
     <div className="desk-stage camera-stage">
       <button className="btn exit-session" type="button" onClick={() => { cleanupAll(); onExit(); }}>END SESSION</button>
@@ -109,7 +103,6 @@ export default function TurfCamerasPage({ session, onStartReview, onExit, onOpen
               {displayedCameras.map((cam, idx) => {
                 const isLive = !!liveMap[cam.camera_id];
                 const isRec = !!recMap[cam.camera_id];
-                const bufSec = (chunksMap[cam.camera_id] || []).length;
 
                 return (
                   <div
@@ -120,7 +113,7 @@ export default function TurfCamerasPage({ session, onStartReview, onExit, onOpen
                     }}
                     style={{
                       border: "1px solid var(--border-light)",
-                      borderRadius: 12,
+                      borderRadius: 0,
                       overflow: "hidden",
                       background: "var(--bg-surface)",
                     }}
@@ -136,9 +129,7 @@ export default function TurfCamerasPage({ session, onStartReview, onExit, onOpen
                       }}
                     >
                       <video
-                        ref={(el) => {
-                          videoRefs.current[cam.camera_id] = el;
-                        }}
+                        ref={(el) => { videoRefs.current[cam.camera_id] = el; }}
                         autoPlay
                         playsInline
                         muted
@@ -146,11 +137,54 @@ export default function TurfCamerasPage({ session, onStartReview, onExit, onOpen
                           width: "100%",
                           height: "100%",
                           objectFit: viewMode === "ALL" ? "cover" : "contain",
-                          display: isLive ? "block" : "none",
+                          display: isLive && trimSource?.cameraId !== cam.camera_id ? "block" : "none",
                         }}
                       />
+                      {trimSource?.cameraId === cam.camera_id && (
+                        <video
+                          key={trimVideoUrl}
+                          ref={trimVideoRef}
+                          playsInline
+                          src={trimVideoUrl}
+                          onLoadedMetadata={(event) => { event.currentTarget.currentTime = clipStartSec; setTrimPlayheadSec(clipStartSec); }}
+                          onTimeUpdate={(event) => {
+                            setTrimPlayheadSec(event.currentTarget.currentTime);
+                            if (event.currentTarget.currentTime >= clipEndSec) {
+                              event.currentTarget.pause();
+                              setTrimPlaying(false);
+                            }
+                          }}
+                          style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }}
+                        />
+                      )}
+                      {trimSource?.cameraId === cam.camera_id && (
+                        <div className="clip-editor-panel">
+                          <div className="clip-editor-toolbar">
+                            <button type="button" className="clip-editor-play" onClick={() => {
+                              const video = trimVideoRef.current;
+                              if (!video) return;
+                              if (video.paused) {
+                                if (video.currentTime < clipStartSec || video.currentTime >= clipEndSec) video.currentTime = clipStartSec;
+                                video.play().then(() => setTrimPlaying(true)).catch(() => {});
+                              } else { video.pause(); setTrimPlaying(false); }
+                            }}>{trimPlaying ? "Ⅱ" : "▶"}</button>
+                            <span className="clip-editor-position">{formatFrameTime(trimPlayheadSec)}</span>
+                            <span className="clip-editor-in">IN {formatFrameTime(clipStartSec)}</span>
+                            <span className="clip-editor-out">OUT {formatFrameTime(clipEndSec)}</span>
+                          </div>
+                          <ClipTrimLine
+                            duration={trimSource.duration}
+                            start={clipStartSec}
+                            end={clipEndSec}
+                            playhead={trimPlayheadSec}
+                            onStartChange={(value) => { setClipStartSec(value); if (trimVideoRef.current) trimVideoRef.current.currentTime = value; }}
+                            onEndChange={(value) => { setClipEndSec(value); if (trimVideoRef.current && trimVideoRef.current.currentTime > value) trimVideoRef.current.currentTime = value; }}
+                            onPlayheadChange={(value) => { setTrimPlayheadSec(value); if (trimVideoRef.current) trimVideoRef.current.currentTime = value; }}
+                          />
+                        </div>
+                      )}
 
-                      {!isLive && (
+                      {!isLive && trimSource?.cameraId !== cam.camera_id && (
                         <div
                           style={{
                             height: "100%",
@@ -193,7 +227,7 @@ export default function TurfCamerasPage({ session, onStartReview, onExit, onOpen
                           <span
                             className={`pill camera-status-pill ${isRec ? "recording" : isLive ? "live" : "idle"}`}
                           >
-                            {isRec ? `REC ${bufSec}s` : isLive ? "Live" : "Idle"}
+                            {isRec ? "Recording" : isLive ? "Live" : "Idle"}
                           </span>
 
                           <button
@@ -212,6 +246,7 @@ export default function TurfCamerasPage({ session, onStartReview, onExit, onOpen
                     <div style={{ padding: 10 }}>
                       <select
                         className="select"
+                        data-lenis-prevent
                         style={{
                           padding: "6px 8px",
                           fontSize: 12,
@@ -265,9 +300,10 @@ export default function TurfCamerasPage({ session, onStartReview, onExit, onOpen
                           ) : (
                             <button
                               type="button"
-                              className="btn"
+                              className={`btn ${isRec ? "btn-primary" : ""}`}
                               style={{ padding: "5px 10px", fontSize: 12 }}
-                              onClick={() => stopCamera(cam.camera_id)}
+                              onClick={() => isRec ? handleStopAndTrim(cam.camera_id) : stopCamera(cam.camera_id)}
+                              disabled={running}
                             >
                               Stop Live
                             </button>
@@ -278,7 +314,8 @@ export default function TurfCamerasPage({ session, onStartReview, onExit, onOpen
                               type="button"
                               className="btn"
                               style={{ padding: "5px 10px", fontSize: 12 }}
-                              onClick={() => startRecording(cam.camera_id)}
+                              onClick={() => { setTrimPlaying(false); startRecording(cam.camera_id); }}
+                              disabled={!isLive}
                             >
                               ● Record
                             </button>
@@ -286,15 +323,11 @@ export default function TurfCamerasPage({ session, onStartReview, onExit, onOpen
                             <button
                               type="button"
                               className="btn"
-                              style={{
-                                padding: "5px 10px",
-                                fontSize: 12,
-                                color: "#9b1c1c",
-                                borderColor: "#f5c2c7",
-                              }}
-                              onClick={() => stopRecording(cam.camera_id)}
+                              style={{ padding: "5px 10px", fontSize: 12 }}
+                              onClick={() => handleStopRecording(cam.camera_id)}
+                              disabled={running}
                             >
-                              ■ Stop
+                              {running ? "Preparing Timeline…" : "■ Stop Recording"}
                             </button>
                           )}
 
@@ -309,7 +342,7 @@ export default function TurfCamerasPage({ session, onStartReview, onExit, onOpen
                         </div>
 
                         <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {cam.stream_code} · {bufSec}s buffered
+                          {cam.stream_code} · {isRec ? "Recording live source" : trimSource?.cameraId === cam.camera_id && isLive ? "Recording stopped · live feed active" : isLive ? "Live feed" : "Stream stopped"}
                         </span>
                       </div>
                     </div>
@@ -330,10 +363,14 @@ export default function TurfCamerasPage({ session, onStartReview, onExit, onOpen
                 marginBottom: 14,
               }}
             >
-              Choose a video source, then select Wide Ball or No Ball for analysis.
+              Select a review type, choose a camera, and extract the exact recorded moment.
             </p>
 
             <div style={{ marginBottom: 14 }}>
+              <label className="btn" style={{ display: "inline-block", marginBottom: 10 }}>
+                Load computer video
+                <input type="file" accept="video/*" hidden onChange={(e) => handleLoadLocalMedia(e.target.files?.[0])} />
+              </label>
               <div className="control-label">
                 Review type
               </div>
@@ -365,85 +402,21 @@ export default function TurfCamerasPage({ session, onStartReview, onExit, onOpen
               </div>
               {reviewType === "NO_BALL" && (
                 <p style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 8 }}>
-                  No-ball rule selected: compare the ball’s first bounce with the middle line. Automatic calls need that line, bowler direction, and the bounce point calibrated for this camera; the current model detects the ball only.
+                  No-ball review selected. The extracted clip is presented for a manual umpire call.
                 </p>
               )}
             </div>
 
             <div style={{ marginBottom: 14 }}>
-              <div className="control-label">Video source</div>
-              <div
-                style={{
-                  display: "flex",
-                  gap: 6,
-                  flexWrap: "wrap",
-                  margin: "8px 0 12px",
-                }}
-              >
-                {[["CAMERA", "Live Camera"], ["YOUTUBE", "YouTube"], ["UPLOAD", "Computer File"]].map(([mode, label]) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    className={`btn ${sourceMode === mode ? "btn-primary" : ""}`}
-                    onClick={() => setSourceMode(mode)}
-                  >
-                    {label}
+              <div className="control-label">Camera clip</div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 8 }}>
+                    {cameras.map((cam, idx) => (
+                      <button key={cam.camera_id} type="button" className={`btn ${clipCameraId === cam.camera_id ? "btn-primary" : ""}`} onClick={() => setClipCameraId(cam.camera_id)}>
+                        Camera {idx + 1}
                   </button>
                 ))}
               </div>
-
-              {sourceMode === "YOUTUBE" && (
-                <>
-                  <label className="field-label" htmlFor="youtube-url">YouTube match video or live link</label>
-                  <input id="youtube-url" className="input" type="url" value={youtubeUrl} onChange={(event) => setYoutubeUrl(event.target.value)} placeholder="https://www.youtube.com/watch?v=…" />
-                  <div className="grid-2" style={{ gap: 8, marginTop: 8 }}>
-                    <div>
-                      <label className="field-label" htmlFor="youtube-start">Start timestamp</label>
-                      <input id="youtube-start" className="input" type="text" inputMode="numeric" placeholder="HH:MM:SS" value={youtubeStartSec} onChange={(event) => setYoutubeStartSec(event.target.value)} />
-                    </div>
-                    <div>
-                      <label className="field-label" htmlFor="youtube-end">End timestamp</label>
-                      <input id="youtube-end" className="input" type="text" inputMode="numeric" placeholder="HH:MM:SS" value={youtubeEndSec} onChange={(event) => setYoutubeEndSec(event.target.value)} />
-                    </div>
-                  </div>
-                  {youtubeVideoId && <iframe title="YouTube cricket match source" src={`https://www.youtube-nocookie.com/embed/${youtubeVideoId}?playsinline=1`} allow="accelerometer; autoplay; encrypted-media; picture-in-picture; web-share" allowFullScreen style={{ width: "100%", aspectRatio: "16 / 9", border: 0, borderRadius: 8, marginTop: 10 }} />}
-                  <p style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 6 }}>Enter timestamps as HH:MM:SS. The model analyzes that full range.</p>
-                </>
-              )}
-
-              {sourceMode === "UPLOAD" && (
-                <>
-                  <label className="field-label" htmlFor="video-file">Select a video from this computer</label>
-                  <input id="video-file" className="input" type="file" accept="video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-msvideo,video/*" onChange={(event) => setSelectedVideoFile(event.target.files?.[0] || null)} />
-                  <div className="grid-2" style={{ gap: 8, marginTop: 8 }}>
-                    <div>
-                      <label className="field-label" htmlFor="upload-start">Clip start (minutes:seconds)</label>
-                      <input id="upload-start" className="input" type="text" inputMode="numeric" placeholder="0:00" value={uploadStartTime} onChange={(event) => setUploadStartTime(event.target.value)} />
-                    </div>
-                    <div>
-                      <label className="field-label" htmlFor="upload-end">Clip end (minutes:seconds)</label>
-                      <input id="upload-end" className="input" type="text" inputMode="numeric" placeholder="1:11" value={uploadEndTime} onChange={(event) => setUploadEndTime(event.target.value)} />
-                    </div>
-                  </div>
-                  <p style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 6 }}>
-                    {selectedVideoFile ? `${selectedVideoFile.name} · ${(selectedVideoFile.size / (1024 * 1024)).toFixed(1)} MB` : "The model analyzes only the selected time range. Use m:ss (for example 1:11; seconds must be 00–59). Supported: MP4, MOV, WebM, MKV, AVI. Maximum 500 MB and 10 minutes."}
-                  </p>
-                </>
-              )}
-
-              {sourceMode === "CAMERA" && (
-                <>
-                  <div className="control-label">Camera clip</div>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 8 }}>
-                    {cameras.map((cam, idx) => (
-                      <button key={cam.camera_id} type="button" className={`btn ${clipCameraId === cam.camera_id ? "btn-primary" : ""}`} onClick={() => setClipCameraId(cam.camera_id)}>
-                        Cam {idx + 1} Clip ({(chunksMap[cam.camera_id] || []).length}s)
-                      </button>
-                    ))}
-                  </div>
-                  <p style={{ fontSize: 11, color: "var(--text-muted)" }}>Record a short clip, then analyze the recording.</p>
-                </>
-              )}
+              <p style={{ fontSize: 11, color: "var(--text-muted)" }}>Start Live, then Record. Stop Recording to open its playback line and trim handles; the live feed can stay on.</p>
 
               <div className="delivery-fields">
                 <div className="delivery-serial">Delivery #{deliveryNumber}</div>
@@ -465,13 +438,54 @@ export default function TurfCamerasPage({ session, onStartReview, onExit, onOpen
               className="btn btn-primary"
               style={{ width: "100%", padding: 11 }}
               onClick={handleRunAnalysis}
-              disabled={running}
+              disabled={running || !trimSource || trimSource.cameraId !== clipCameraId}
             >
-              {running ? "Preparing clip and running model…" : "Run Model & Open Review →"}
+              {running ? "Extracting clip…" : trimSource?.cameraId === clipCameraId ? "Extract Selected Clip & Open Review →" : "Load video or stop camera to trim"}
             </button>
           </aside>
         </div>
       </main>
     </div>
   );
+}
+
+function ClipTrimLine({ duration, start, end, playhead, onStartChange, onEndChange, onPlayheadChange }) {
+  const scale = 1000;
+  const safeDuration = Math.max(duration, 0.1);
+  const startPoint = Math.round((start / safeDuration) * scale);
+  const endPoint = Math.round((end / safeDuration) * scale);
+  return (
+    <div className="clip-trim-control" aria-label="Choose the clip start and end">
+      <div className="clip-trim-track" style={{ "--trim-left": `${(startPoint / scale) * 100}%`, "--trim-right": `${100 - (endPoint / scale) * 100}%` }}>
+        <input
+          type="range" min="0" max={scale} step="1" value={startPoint}
+          aria-label="Clip start point"
+          onChange={(event) => onStartChange(Math.max(0, Math.min(Number(event.target.value) / scale * safeDuration, end - 0.1)))}
+        />
+        <input
+          type="range" min="0" max={scale} step="1" value={endPoint}
+          aria-label="Clip end point"
+          onChange={(event) => onEndChange(Math.min(safeDuration, Math.max(Number(event.target.value) / scale * safeDuration, start + 0.1)))}
+        />
+        <input
+          className="clip-playhead-range"
+          type="range" min="0" max={scale} step="1"
+          value={Math.max(0, Math.min(scale, Math.round((playhead / safeDuration) * scale)))}
+          aria-label="Playback position"
+          onChange={(event) => onPlayheadChange(Number(event.target.value) / scale * safeDuration)}
+        />
+      </div>
+      <div className="clip-trim-caption"><span>IN FRAME {Math.floor(start * 30)}</span><span>DRAG TO TRIM</span><span>OUT FRAME {Math.floor(end * 30)}</span></div>
+    </div>
+  );
+}
+
+function formatFrameTime(seconds, fps = 30) {
+  const frame = Math.floor(Math.max(0, seconds) * fps);
+  const totalSeconds = Math.floor(frame / fps);
+  const hours = String(Math.floor(totalSeconds / 3600)).padStart(2, "0");
+  const minutes = String(Math.floor((totalSeconds % 3600) / 60)).padStart(2, "0");
+  const secs = String(totalSeconds % 60).padStart(2, "0");
+  const frames = String(frame % fps).padStart(2, "0");
+  return `${hours}:${minutes}:${secs}:${frames}`;
 }

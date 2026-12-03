@@ -23,11 +23,10 @@ export default function ReviewStudioPage({
     return review?.clipBlob ? URL.createObjectURL(review.clipBlob) : null;
   }, [review]);
   const predictedVideoSrc = useMemo(() => {
-    const clipUrl = review?.predicted_clip_url;
-    return clipUrl ? (/^(blob:|data:|https?:)/.test(clipUrl) ? clipUrl : new URL(clipUrl, API_BASE).toString()) : null;
+    return null;
   }, [review]);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [playhead, setPlayhead] = useState(review.clip_start_sec || 0);
+  const [playhead, setPlayhead] = useState(0);
   const [clipWindow, setClipWindow] = useState({
     start: review.clip_start_sec || 0,
     end: (review.clip_start_sec || 0) + review.duration_sec,
@@ -38,24 +37,51 @@ export default function ReviewStudioPage({
   const [notes, setNotes] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
   const [fullscreenPane, setFullscreenPane] = useState(null);
+  const [fullscreenFallback, setFullscreenFallback] = useState(false);
 
   const videoElRef = useRef(null);
   const predictedVideoRef = useRef(null);
   const rawPaneRef = useRef(null);
   const predictedPaneRef = useRef(null);
+  const objectUrlCleanupTimers = useRef(new Map());
 
   useEffect(() => {
     const syncFullscreenState = () => {
       if (document.fullscreenElement === rawPaneRef.current) setFullscreenPane("raw");
       else if (document.fullscreenElement === predictedPaneRef.current) setFullscreenPane("predicted");
-      else setFullscreenPane(null);
+      else if (!fullscreenFallback) setFullscreenPane(null);
     };
     document.addEventListener("fullscreenchange", syncFullscreenState);
     return () => document.removeEventListener("fullscreenchange", syncFullscreenState);
-  }, []);
+  }, [fullscreenFallback]);
 
-  useEffect(() => () => {
-    if (review?.clipBlob && videoSrc?.startsWith("blob:")) URL.revokeObjectURL(videoSrc);
+  useEffect(() => {
+    const exitFallbackFullscreen = (event) => {
+      if (event.key === "Escape" && fullscreenFallback) {
+        setFullscreenFallback(false);
+        setFullscreenPane(null);
+      }
+    };
+    window.addEventListener("keydown", exitFallbackFullscreen);
+    return () => window.removeEventListener("keydown", exitFallbackFullscreen);
+  }, [fullscreenFallback]);
+
+  useEffect(() => {
+    if (!review?.clipBlob || !videoSrc?.startsWith("blob:")) return undefined;
+    const pendingCleanup = objectUrlCleanupTimers.current.get(videoSrc);
+    if (pendingCleanup) {
+      clearTimeout(pendingCleanup);
+      objectUrlCleanupTimers.current.delete(videoSrc);
+    }
+    return () => {
+      // React StrictMode replays effects in development. Delay revocation so its
+      // immediate setup pass can reclaim the same URL before the browser loads it.
+      const timer = setTimeout(() => {
+        URL.revokeObjectURL(videoSrc);
+        objectUrlCleanupTimers.current.delete(videoSrc);
+      }, 1000);
+      objectUrlCleanupTimers.current.set(videoSrc, timer);
+    };
   }, [review, videoSrc]);
 
   useEffect(() => {
@@ -69,6 +95,10 @@ export default function ReviewStudioPage({
     const el = videoElRef.current;
     if (!el || !videoSrc) return;
     if (el.paused) {
+      if (el.currentTime >= clipWindow.end - 0.05) {
+        handleReplay();
+        return;
+      }
       el.play().catch(() => {});
       predictedVideoRef.current?.play().catch(() => {});
     } else {
@@ -80,30 +110,46 @@ export default function ReviewStudioPage({
   function handleReplay() {
     const el = videoElRef.current;
     if (!el || !videoSrc) return;
-    el.currentTime = clipWindow.start;
-    if (predictedVideoRef.current) predictedVideoRef.current.currentTime = clipWindow.start;
-    el.playbackRate = speed;
-    el.play().catch(() => {});
+    const startAt = clipWindow.start;
+    const replay = () => {
+      el.removeEventListener("seeked", replay);
+      el.playbackRate = speed;
+      el.play().catch(() => {});
+    };
+    el.pause();
+    el.addEventListener("seeked", replay, { once: true });
+    el.currentTime = startAt;
+    if (Math.abs(el.currentTime - startAt) < 0.01) replay();
+    if (predictedVideoRef.current) predictedVideoRef.current.currentTime = startAt;
     predictedVideoRef.current?.play().catch(() => {});
   }
 
-  async function handleFullscreen(paneRef) {
+  async function handleFullscreen(paneRef, paneName) {
     const target = paneRef.current;
     if (!target) return;
     try {
       if (document.fullscreenElement === target) await document.exitFullscreen?.();
+      else if (fullscreenFallback && fullscreenPane === paneName) {
+        setFullscreenFallback(false);
+        setFullscreenPane(null);
+      }
       else {
         if (document.fullscreenElement) await document.exitFullscreen?.();
         await target.requestFullscreen?.();
+        if (document.fullscreenElement !== target) {
+          setFullscreenPane(paneName);
+          setFullscreenFallback(true);
+        }
       }
     } catch {
-      // Browser may block fullscreen when it did not start from a direct click.
+      setFullscreenPane(paneName);
+      setFullscreenFallback(true);
     }
   }
 
   const finalCall =
     decisionMode === "USE_AI"
-      ? review.ai_suggestion
+      ? "INCONCLUSIVE"
       : decisionMode === "INCONCLUSIVE"
       ? "INCONCLUSIVE"
       : overrideCall;
@@ -118,10 +164,10 @@ export default function ReviewStudioPage({
       duration_sec: review.duration_sec,
       delivery_number: review.delivery_number,
       delivery_label: review.delivery_label,
-      ai_suggestion: review.ai_suggestion,
+      ai_suggestion: "INCONCLUSIVE",
       decision_mode: decisionMode,
       final_call: finalCall,
-      agreed_with_ai: finalCall === review.ai_suggestion,
+      agreed_with_ai: false,
       training_eligible: finalCall !== "INCONCLUSIVE",
       notes,
       timestamp: new Date().toLocaleTimeString(),
@@ -162,7 +208,7 @@ export default function ReviewStudioPage({
             <strong>
               {review.camera_id === "upload"
                 ? `Uploaded video · ${review.duration_sec}s`
-                : `${review.camera_label || review.camera_id} · ${review.duration_sec}s Clip`}
+                : `${review.camera_label || review.camera_id} · ${Number(review.duration_sec).toFixed(1)}s Clip`}
             </strong>
             <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
               Review ID: {review.review_id}
@@ -182,20 +228,20 @@ export default function ReviewStudioPage({
           <div
             className={`review-video-pair ${predictedVideoSrc ? "has-prediction" : ""}`}
           >
-            <div ref={rawPaneRef} className="review-video-pane">
+            <div ref={rawPaneRef} className={`review-video-pane ${fullscreenFallback && fullscreenPane === "raw" ? "is-fullscreen-fallback" : ""}`}>
               <div className="review-video-pane-heading">
                 <div className="micro">RAW EXTRACTED CLIP</div>
-                <button type="button" className="btn" onClick={() => handleFullscreen(rawPaneRef)} disabled={!videoSrc}>
+                  <button type="button" className="btn" onClick={() => handleFullscreen(rawPaneRef, "raw")} disabled={!videoSrc}>
                   {fullscreenPane === "raw" ? "EXIT FULLSCREEN" : "FULLSCREEN RAW"}
                 </button>
               </div>
               {videoSrc ? (
+              <>
               <video
                 ref={videoElRef}
                 src={videoSrc}
                 playsInline
-                controls
-                controlsList="nodownload nofullscreen"
+                controls={false}
                 onPlay={() => {
                   setIsPlaying(true);
                   if (predictedVideoRef.current?.paused) predictedVideoRef.current.play().catch(() => {});
@@ -218,8 +264,9 @@ export default function ReviewStudioPage({
                   setClipWindow({ start, end });
                   event.currentTarget.currentTime = start;
                   if (predictedVideoRef.current) predictedVideoRef.current.currentTime = start;
-                  setPlayhead(start);
+                  setPlayhead(0);
                 }}
+                onError={() => setStatusMsg("This clip could not be decoded fully. Re-extract the range or choose a different recording.")}
                 onTimeUpdate={(event) => {
                   const { start: startAt, end: endAt } = clipWindow;
                   if (event.currentTarget.currentTime < startAt) {
@@ -228,7 +275,7 @@ export default function ReviewStudioPage({
                   if (predictedVideoRef.current && Math.abs(predictedVideoRef.current.currentTime - event.currentTarget.currentTime) > 0.15) {
                     predictedVideoRef.current.currentTime = event.currentTarget.currentTime;
                   }
-                  setPlayhead(Math.min(endAt, event.currentTarget.currentTime));
+                  setPlayhead(Math.min(endAt, event.currentTarget.currentTime) - startAt);
                   if (event.currentTarget.currentTime >= endAt) {
                     event.currentTarget.pause();
                     predictedVideoRef.current?.pause();
@@ -241,6 +288,26 @@ export default function ReviewStudioPage({
                   display: "block",
                 }}
               />
+              {videoSrc && (
+                <div className="clip-timeline fullscreen-clip-timeline">
+                  <input aria-label="Seek within selected delivery clip" type="range" min={0} max={Math.max(0.1, clipWindow.end - clipWindow.start)} step="0.1" value={Math.min(clipWindow.end - clipWindow.start, Math.max(0, playhead))} onChange={(event) => {
+                    const offset = Number(event.target.value);
+                    setPlayhead(offset);
+                    if (videoElRef.current) videoElRef.current.currentTime = clipWindow.start + offset;
+                  }} />
+                  <span>{Math.floor(playhead)}s / {Math.floor(clipWindow.end - clipWindow.start)}s</span>
+                </div>
+              )}
+              <div className="review-playback-controls">
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <button type="button" className="btn" onClick={handleTogglePlay} disabled={!videoSrc}>{isPlaying ? "Pause" : "Play"}</button>
+                  <button type="button" className="btn" onClick={handleReplay} disabled={!videoSrc}>Replay</button>
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  {[0.25, 0.5, 1.0].map((rate) => <button key={rate} type="button" className={`btn ${speed === rate ? "btn-primary" : ""}`} onClick={() => setSpeed(rate)} disabled={!videoSrc}>{rate}x</button>)}
+                </div>
+              </div>
+              </>
             ) : (
               <div
                 style={{
@@ -255,10 +322,10 @@ export default function ReviewStudioPage({
             )}
             </div>
             {predictedVideoSrc && (
-              <div ref={predictedPaneRef} className="review-video-pane">
+              <div ref={predictedPaneRef} className={`review-video-pane ${fullscreenFallback && fullscreenPane === "predicted" ? "is-fullscreen-fallback" : ""}`}>
                 <div className="review-video-pane-heading">
                   <div className="micro">MODEL DETECTIONS / TRACK TRAIL</div>
-                  <button type="button" className="btn" onClick={() => handleFullscreen(predictedPaneRef)}>
+                  <button type="button" className="btn" onClick={() => handleFullscreen(predictedPaneRef, "predicted")}>
                     {fullscreenPane === "predicted" ? "EXIT FULLSCREEN" : "FULLSCREEN MODEL"}
                   </button>
                 </div>
@@ -291,128 +358,10 @@ export default function ReviewStudioPage({
             )}
           </div>
 
-          {videoSrc && (
-            <div className="clip-timeline">
-              <input
-                aria-label="Seek within selected delivery clip"
-                type="range"
-                min={clipWindow.start}
-                max={clipWindow.end}
-                step="0.1"
-                value={Math.min(clipWindow.end, Math.max(clipWindow.start, playhead))}
-                onChange={(event) => {
-                  const time = Number(event.target.value);
-                  setPlayhead(time);
-                  if (videoElRef.current) videoElRef.current.currentTime = time;
-                  if (predictedVideoRef.current) predictedVideoRef.current.currentTime = time;
-                }}
-              />
-              <span>{Math.max(0, Math.floor(playhead - clipWindow.start))}s / {Math.floor(clipWindow.end - clipWindow.start)}s</span>
-            </div>
-          )}
-
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: 8,
-              marginTop: 12,
-            }}
-          >
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className="btn"
-                onClick={handleTogglePlay}
-                disabled={!videoSrc}
-              >
-                {isPlaying ? "Pause" : "Play"}
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={handleReplay}
-                disabled={!videoSrc}
-              >
-                Replay
-              </button>
-            </div>
-
-            <div style={{ display: "flex", gap: 6 }}>
-              {[0.25, 0.5, 1.0].map((rate) => (
-                <button
-                  key={rate}
-                  type="button"
-                  className={`btn ${speed === rate ? "btn-primary" : ""}`}
-                  onClick={() => setSpeed(rate)}
-                  disabled={!videoSrc}
-                >
-                  {rate}x
-                </button>
-              ))}
-            </div>
-          </div>
         </section>
 
         <aside style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          <div className="card ai-card" data-reveal="rise">
-            <div className="ai-heading"
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                fontSize: 13,
-                fontWeight: 600,
-              }}
-            >
-              <span className="ai-eyebrow">AI SUGGESTION <i> / MODEL READ</i></span>
-              <span className="ai-confidence">
-                {review.metrics?.detector_status === "NO_BALL_OBJECT_FOUND"
-                  ? "MODEL RAN / NO BALL OBJECT"
-                  : review.metrics?.detector_status === "LOW_CONF_ONLY"
-                  ? "WEAK BALL CANDIDATES"
-                  : review.confidence == null
-                  ? "MODEL OUTPUT / UNAVAILABLE"
-                  : `${String(review.confidence).replace(/%$/, "")}% DETECTION CONFIDENCE`}
-              </span>
-            </div>
-
-            <div className="alert-wide ai-callout">
-              <span className="micro">SUGGESTED CALL</span>
-              <strong className={`call-tone ${review.ai_suggestion.toLowerCase()}`}>{review.ai_suggestion.replaceAll("_", " ")}</strong>
-              <p>
-                {review.summary_reason}
-              </p>
-            </div>
-
-            <div className="metric-row">
-              <span>Ball detections</span>
-              <strong>{review.ball_detections}</strong>
-            </div>
-            <div className="metric-row">
-              <span>Low confidence candidates</span>
-              <strong>{review.metrics?.low_conf_candidates ?? 0}</strong>
-            </div>
-            <div className="metric-row">
-              <span>Kalman bridge samples</span>
-              <strong>{review.metrics?.kalman_bridged_frames ?? 0}</strong>
-            </div>
-            <div className="metric-row">
-              <span>Wide line offset</span>
-              <strong>{review.wide_offset}</strong>
-            </div>
-            {review.review_type === "NO_BALL" && (
-              <div className="metric-row">
-                <span>Middle-line bounce check</span>
-                <strong>{review.metrics?.no_ball_rule_status || "Needs camera calibration"}</strong>
-              </div>
-            )}
-            <div className="metric-row" style={{ borderBottom: "none" }}>
-              <span>Batter shift</span>
-              <strong>{review.batter_shift}</strong>
-            </div>
-          </div>
+          <div className="card ai-card" data-reveal="rise"><h2 style={{ fontSize: 16 }}>Clip ready for review</h2><p>Model processing is not connected in this frontend package. Review the extracted clip and record the umpire call manually.</p></div>
 
           <form className="card decision-card" onSubmit={handleConfirmDecision} data-reveal="rise">
             <h2 style={{ fontSize: 16, marginBottom: 4 }}>
@@ -437,7 +386,7 @@ export default function ReviewStudioPage({
               style={{ marginBottom: 8 }}
               onClick={() => setDecisionMode("USE_AI")}
             >
-              <strong>Use AI Suggestion</strong>
+              <strong>Leave Inconclusive</strong>
               <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
                 Call: {review.ai_suggestion}
               </div>
@@ -451,7 +400,7 @@ export default function ReviewStudioPage({
               style={{ marginBottom: 8 }}
               onClick={() => setDecisionMode("OVERRIDE_AI")}
             >
-              <strong>Override AI Suggestion</strong>
+              <strong>Record Umpire Call</strong>
               <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
                 Choose human call manually
               </div>
@@ -461,6 +410,7 @@ export default function ReviewStudioPage({
               <div style={{ marginBottom: 10 }}>
                 <select
                   className="select"
+                  data-lenis-prevent
                   value={overrideCall}
                   onChange={(e) => setOverrideCall(e.target.value)}
                 >

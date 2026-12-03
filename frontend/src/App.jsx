@@ -1,32 +1,41 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import SessionConnectPage from "./pages/SessionConnectPage";
 import TurfCamerasPage from "./pages/TurfCamerasPage";
 import ReviewStudioPage from "./pages/ReviewStudioPage";
 import RlLogsPage from "./pages/RlLogsPage";
 import { useLogs } from "./hooks/useLogs";
 import { useReview } from "./hooks/useReview";
-
-const HeroCanvas = lazy(() => import("./components/HeroCanvas.jsx"));
+import CricketPreloader from "./components/CricketPreloader";
+import SessionTransition from "./components/SessionTransition";
+import { expoOut, scrollConfig } from "./scroll.config";
 
 export default function App() {
   const [session, setSession] = useState(null);
-  const { latestReview, setLatestReview, startReview } = useReview();
+  const { latestReview, setLatestReview } = useReview();
   const { logs, addLog, clearLogs, stats } = useLogs();
   const [stage, setStage] = useState("LOCKED");
   const [logsOpen, setLogsOpen] = useState(false);
   const [preloaded, setPreloaded] = useState(false);
-  const [deliveryCount, setDeliveryCount] = useState(0.1);
+  const [homeRevealed, setHomeRevealed] = useState(false);
   const cursorRef = useRef(null);
   const lenisRef = useRef(null);
+  const transitionRef = useRef(null);
+  const scrollProgressRef = useRef(null);
+  const motionHoldRef = useRef(true);
 
-  useEffect(() => {
-    const started = performance.now();
-    const timer = window.setInterval(() => {
-      const progress = Math.min(1, (performance.now() - started) / 1250);
-      setDeliveryCount(Number((0.1 + progress * 5.5).toFixed(1)));
-      if (progress === 1) window.clearInterval(timer);
-    }, 24);
-    return () => window.clearInterval(timer);
+  const revealHome = useCallback(() => {
+    setHomeRevealed(true);
+  }, []);
+
+  const finishPreloader = useCallback(() => {
+    setPreloaded(true);
+    motionHoldRef.current = false;
+    lenisRef.current?.start();
+  }, []);
+
+  const pauseForPreloader = useCallback(() => {
+    motionHoldRef.current = true;
+    lenisRef.current?.stop();
   }, []);
 
   useEffect(() => {
@@ -79,7 +88,6 @@ export default function App() {
     let cleanup;
 
     async function initializeMotion() {
-      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
       const [{ default: Lenis }, gsapModule, scrollTriggerModule] = await Promise.all([
         import("lenis"), import("gsap"), import("gsap/ScrollTrigger"),
       ]);
@@ -87,31 +95,54 @@ export default function App() {
       gsap = gsapModule.gsap || gsapModule.default;
       ScrollTrigger = scrollTriggerModule.ScrollTrigger || scrollTriggerModule.default;
       gsap.registerPlugin(ScrollTrigger);
-      lenis = new Lenis({ duration: 1.2, easing: (t) => Math.min(1, 1.001 - Math.pow(2, -10 * t)), smoothWheel: true, syncTouch: true, touchMultiplier: 1.15 });
+      ScrollTrigger.config({ ignoreMobileResize: true });
+      lenis = new Lenis({ ...scrollConfig, autoRaf: false, smoothWheel: true });
       lenisRef.current = lenis;
+      if (motionHoldRef.current) lenis.stop();
       const tick = (time) => lenis?.raf(time * 1000);
-      const onScroll = () => {
+      let anchorClick;
+      const track = document.querySelector(".pipeline-grid");
+      const onScroll = (event = {}) => {
         ScrollTrigger.update();
-        
+        if (scrollProgressRef.current) {
+          const limit = event.limit ?? Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+          const scroll = event.scroll ?? window.scrollY;
+          scrollProgressRef.current.style.transform = `scaleX(${Math.min(1, Math.max(0, scroll / Math.max(1, limit)))})`;
+        }
       };
       lenis.on("scroll", onScroll);
       gsap.ticker.add(tick);
       gsap.ticker.lagSmoothing(0);
 
       const context = gsap.context(() => {
-        gsap.fromTo(".statement-copy h2 span", { color: "#8c8782" }, {
-          color: "#ede9e0", ease: "none",
+        gsap.fromTo(".statement-copy h2 span", { y: 14, opacity: .55 }, {
+          y: 0, opacity: 1, ease: "none",
           scrollTrigger: { trigger: ".statement-section", start: "top 66%", end: "bottom 48%", scrub: true },
         });
-        gsap.utils.toArray(".pipeline-card").forEach((card, index) => gsap.fromTo(card.querySelector(".pipeline-art"),
-          { clipPath: "inset(0 0 100% 0)" },
-          { clipPath: "inset(0 0 0% 0)", duration: .8, ease: "power4.inOut", delay: index * .05,
-            scrollTrigger: { trigger: card, start: "top 82%", toggleActions: "play none none none" } }));
+        anchorClick = (event) => {
+          const anchor = event.target.closest?.('a[href^="#"]');
+          if (!anchor || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          const target = document.querySelector(anchor.getAttribute("href"));
+          if (!target) return;
+          event.preventDefault();
+          lenis.scrollTo(target, { duration: scrollConfig.anchorDuration, easing: expoOut });
+        };
+        document.addEventListener("click", anchorClick);
 
-
+        const refreshAfterAssets = async () => {
+          try {
+            await document.fonts?.ready;
+            const imageUrls = [...(track?.querySelectorAll(".pipeline-image") || [])].map((item) => item.style.getPropertyValue("--panel-image").match(/url\(["']?(.*?)["']?\)/)?.[1]).filter(Boolean);
+            await Promise.all(imageUrls.map((url) => { const image = new Image(); image.src = url; return image.decode?.().catch(() => undefined); }));
+          } catch { /* Keep the gallery available if an optional asset fails. */ }
+          if (!disposed) ScrollTrigger.refresh();
+        };
+        refreshAfterAssets();
       });
 
       cleanup = () => {
+        lenis?.off("scroll", onScroll);
+        document.removeEventListener("click", anchorClick);
         context.revert();
         lenis?.destroy();
         lenisRef.current = null;
@@ -123,27 +154,38 @@ export default function App() {
     return () => { disposed = true; cleanup?.(); };
   }, []);
 
-  function handleSessionConnected(nextSession) {
-    clearLogs();
-    setSession(nextSession);
-    setStage("CAMERAS");
-    window.history.pushState({ session: true }, "", "/session");
-    if (lenisRef.current) lenisRef.current.scrollTo(0, { immediate: true });
-    else window.scrollTo({ top: 0, behavior: "instant" });
+  async function handleSessionConnected(nextSession) {
+    const openCameras = () => {
+      clearLogs();
+      setLatestReview(null);
+      setSession(nextSession);
+      setStage("CAMERAS");
+      window.history.pushState({ session: true }, "", "/session");
+      requestAnimationFrame(() => {
+        const desk = document.querySelector(".session-main");
+        if (lenisRef.current) lenisRef.current.scrollTo(desk || 0, { immediate: true });
+        else window.scrollTo({ top: 0, behavior: "instant" });
+      });
+    };
+    if (transitionRef.current) await transitionRef.current.play("session", { session: nextSession, lenis: lenisRef.current, onCovered: openCameras });
+    else openCameras();
   }
 
-  function resetSession() {
-    setStage("LOCKED");
-    setSession(null);
-    setLatestReview(null);
-    clearLogs();
-    window.history.pushState({}, "", "/");
-    setLogsOpen(false);
-    if (lenisRef.current) lenisRef.current.scrollTo(0, { immediate: true });
-    else window.scrollTo({ top: 0, behavior: "instant" });
+  async function resetSession() {
+    const closeCameras = () => {
+      setStage("LOCKED");
+      setSession(null);
+      setLatestReview(null);
+      clearLogs();
+      window.history.pushState({}, "", "/");
+      setLogsOpen(false);
+      requestAnimationFrame(() => { lenisRef.current?.scrollTo(0, { immediate: true }); window.scrollTo({ top: 0, behavior: "instant" }); });
+    };
+    if (transitionRef.current) await transitionRef.current.play("exit", { lenis: lenisRef.current, onCovered: closeCameras });
+    else closeCameras();
   }
 
-  if (session && stage !== "LOCKED") return <div className="site-shell session-page">
+  const sessionView = session && stage !== "LOCKED" ? <div className="site-shell session-page">
     <header className="site-nav session-nav">
       <a className="wordmark" href="/" onClick={(event) => { event.preventDefault(); resetSession(); }}>STU<span> / </span>SESSION DESK</a>
       <div className="session-page-title micro">{session.venue_name} / {session.session_code}</div>
@@ -152,17 +194,15 @@ export default function App() {
     <main className="session-main" aria-live="polite">
       <div className="workspace-shell-head" data-reveal="rise"><div><p className="micro section-index">LIVE WORKSPACE / {session.venue_name}</p><h2>{stage === "REVIEW" ? "DELIVERY REVIEW" : "CAMERA FEEDS"}</h2></div><span className="micro workspace-live"><i /> SESSION ACTIVE</span></div>
       <div key={`${session.session_code}-${stage}`} className="workspace-transition">
-        {stage === "CAMERAS" && <TurfCamerasPage key={session.session_code} session={session} onStartReview={startReview} onExit={resetSession} onOpenReview={(review) => { setLatestReview(review); setStage("REVIEW"); }} />}
+        {stage === "CAMERAS" && <TurfCamerasPage key={session.session_code} session={session} onExit={resetSession} onOpenReview={(review) => { setLatestReview(review); setStage("REVIEW"); }} />}
         {stage === "REVIEW" && latestReview && <ReviewStudioPage session={session} reviewFallback={latestReview} onDecisionLogged={addLog} onExit={resetSession} onBackToCameras={() => setStage("CAMERAS")} />}
       </div>
     </main>
     {logsOpen && <div className="logs-overlay" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setLogsOpen(false); }}><section className="logs-dialog" role="dialog" aria-modal="true" aria-labelledby="logs-title"><header><div><p className="micro section-index">SESSION DECISION REGISTER / {logs.length.toString().padStart(2, "0")} ENTRIES</p><h2 id="logs-title">Call logs</h2></div><button type="button" className="btn logs-close" onClick={() => setLogsOpen(false)}>CLOSE X</button></header><RlLogsPage logs={logs} stats={stats} /></section></div>}
-    <div className="grain" aria-hidden="true" />
-  </div>;
+  </div> : null;
 
-  return (
-    <div className="site-shell">
-      {!preloaded && <div className="preloader" onAnimationEnd={(event) => { if (event.target === event.currentTarget) setPreloaded(true); }} aria-hidden="true"><span className="preloader-count">{deliveryCount.toFixed(1)}</span><span className="preloader-label">OVERS / LIVE REVIEW</span><i /></div>}
+  const homeView = (
+    <div className={`site-shell home-page ${homeRevealed ? "home-page-entered" : ""}`}>
       <header className="site-nav">
         <a className="wordmark" href="#top" aria-label="Smart Turf Umpire home">STU<span> / </span>REVIEW DESK</a>
         <nav aria-label="Page navigation"><a href="#system"><span>01</span> SYSTEM</a><a href="#pipeline"><span>02</span> PIPELINE</a><a href="#record"><span>03</span> CALLS ON RECORD</a></nav>
@@ -172,7 +212,6 @@ export default function App() {
       <main id="top">
         <section className="hero-section">
           <div className="hero-image" aria-hidden="true" />
-          <Suspense fallback={null}><HeroCanvas /></Suspense>
           <div className="hero-grid" aria-hidden="true" />
           <div className="hero-content">
             <div className="hero-primary">
@@ -188,7 +227,7 @@ export default function App() {
         <section className="ticker" aria-label="Detection and review process">
           <div className="ticker-track">
             {[0, 1].map((copy) => <div className="ticker-group" key={copy} aria-hidden={copy === 1}>
-              <span>BALL DETECTION <i>+</i></span><span>LIVE OBJECT TRACKING <i>+</i></span><span>CREASE CROSSING CHECK <i>+</i></span><span>WIDE LINE REVIEW <i>+</i></span><span>FRONT-FOOT CHECK <i>+</i></span><span>30 / 45 SEC CLIP BUFFER <i>+</i></span><span>HUMAN FINAL CALL <i>+</i></span><span>DECISION LOGGED <i>+</i></span>
+              <span>BALL DETECTION <i>+</i></span><span>LIVE OBJECT TRACKING <i>+</i></span><span>CREASE CROSSING CHECK <i>+</i></span><span>WIDE LINE REVIEW <i>+</i></span><span>FRONT-FOOT CHECK <i>+</i></span><span>MANUAL CLIP EXTRACTION <i>+</i></span><span>HUMAN FINAL CALL <i>+</i></span><span>DECISION LOGGED <i>+</i></span>
             </div>)}
           </div>
         </section>
@@ -196,21 +235,23 @@ export default function App() {
         <section id="system" className="statement-section section-pad" data-reveal="rise">
           <p className="micro section-index">01 / THE STANDARD</p>
           <div className="statement-copy"><h2>Every call starts<br />with <span>evidence.</span></h2><p>Multiple angles. A rolling buffer. A human umpire with the final say. Every decision enters the ledger.</p></div>
-          <div className="statement-meta micro"><span>2+ CAMERA ANGLES</span><span>30 / 45 SECOND CLIPS</span><span>HUMAN FINAL CALL</span></div>
+          <div className="statement-meta micro"><span>2+ CAMERA ANGLES</span><span>MANUAL CLIP EXTRACTION</span><span>HUMAN FINAL CALL</span></div>
         </section>
 
-        <section id="pipeline" className="pipeline-section section-pad" data-reveal="clip">
+        <section id="pipeline" className="pipeline-section section-pad">
           <div className="section-heading"><p className="micro section-index">02 / THE PIPELINE</p><h2>Four steps.<br /><span>One delivery.</span></h2></div>
+          <div className="pipeline-gallery-shell">
           <div className="pipeline-grid">
             {[
               ["01", "CAPTURE", "Two or more live angles", "/workspace-background.jpg", "CAM 01 / CAM 02"],
-              ["02", "BUFFER", "Rolling memory. 30 or 45 seconds.", "/session-background.jpg", "REC / IN-MEMORY"],
+              ["02", "EXTRACT", "Choose the exact start and end points.", "/session-background.jpg", "MANUAL / IN-MEMORY"],
               ["03", "ANALYSE", "Check the line. Check the crease.", "/lime-hunter-palette.jpg", "WIDE / NO-BALL"],
               ["04", "DECIDE", "The umpire makes the call.", "/workspace-pinterest.jpg", "HUMAN / FINAL"],
-            ].map(([num, title, copy, image, label], index) => <article className="pipeline-card" key={num} data-reveal="rise" style={{ "--reveal-delay": `${index * 90}ms` }}>
-              <div className="pipeline-art" style={{ "--panel-image": `url('${image}')` }}><span className="pipeline-number">{num}</span><span className="micro art-label">{label}</span><span className="viewfinder" /></div>
+            ].map(([num, title, copy, image, label]) => <article className="pipeline-card" key={num} data-panel={num}>
+              <div className="pipeline-art"><div className="pipeline-image" style={{ "--panel-image": `url('${image}')` }} /><span className="pipeline-number">{num}</span><span className="micro art-label">{label}</span><span className="viewfinder" /></div>
               <div className="pipeline-caption"><h3>{title}</h3><p>{copy}</p><span className="micro">PROCESS / {num}</span></div>
             </article>)}
+          </div>
           </div>
         </section>
 
@@ -235,9 +276,16 @@ export default function App() {
         <div className="org-footer-bottom micro"><span>SMART TURF UMPIRE</span><a href="#top">BACK TO TOP</a><span>HUMAN UMPIRE / FINAL SAY</span></div>
       </footer>
       <div className="custom-cursor" ref={cursorRef} aria-hidden="true" />
-      <div className="grain" aria-hidden="true" />
     </div>
   );
+
+  return <>
+    <div className="scroll-progress-line" ref={scrollProgressRef} aria-hidden="true" />
+    {!preloaded && <CricketPreloader onStartMotion={pauseForPreloader} onReveal={revealHome} onFinish={finishPreloader} />}
+    <SessionTransition ref={transitionRef} />
+    <div className="app-home-view" hidden={Boolean(sessionView)}>{homeView}</div>
+    <div className="app-session-view" hidden={!sessionView}>{sessionView}</div>
+  </>;
 }
 
 function CountUp({ value }) {

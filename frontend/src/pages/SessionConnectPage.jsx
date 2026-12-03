@@ -12,7 +12,7 @@ export default function SessionConnectPage({ onSessionConnected }) {
     setLoading(true);
     try {
       const session = await validateSessionCode(code);
-      onSessionConnected(session);
+      await onSessionConnected(session);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -22,7 +22,7 @@ export default function SessionConnectPage({ onSessionConnected }) {
 
   return (
     <div className="locked-stage">
-        <section className="session-panel">
+        <section className={`session-panel ${error ? "is-invalid" : ""}`}>
           <div className="panel-heading">
             <div>
               <h2>Open a match</h2>
@@ -39,7 +39,7 @@ export default function SessionConnectPage({ onSessionConnected }) {
               placeholder="For example, Turf A or turfa"
               autoComplete="off"
             />
-            {error && <p className="form-error" role="alert">{error}</p>}
+            {error && <p className="form-error turf-error" role="alert">ERR 01 / TURF NOT FOUND · {error}</p>}
             <button type="submit" className="btn btn-primary open-session" disabled={loading || !code.trim()}>
               {loading ? "Opening session…" : "Open session"}
             </button>

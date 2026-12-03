@@ -80,6 +80,8 @@ export default function HeroCanvas() {
     const image = new Image();
     let disposed = false;
     let frameId = 0;
+    let heroVisible = true;
+    let tabVisible = !document.hidden;
     let pointerX = .76;
     let pointerY = .5;
     image.onload = () => {
@@ -106,19 +108,34 @@ export default function HeroCanvas() {
     canvas.parentElement?.addEventListener("pointermove", onPointerMove, { passive: true });
 
     const render = (time) => {
-      if (disposed) return;
+      frameId = 0;
+      if (disposed || !heroVisible || !tabVisible) return;
       uniforms.uPointer.value[0] += (pointerX - uniforms.uPointer.value[0]) * .075;
       uniforms.uPointer.value[1] += (pointerY - uniforms.uPointer.value[1]) * .075;
       uniforms.uTime.value = time * .001;
       renderer.render({ scene: mesh });
       if (!reducedMotion) frameId = requestAnimationFrame(render);
     };
+    const visibilityObserver = new IntersectionObserver(([entry]) => {
+      heroVisible = entry.isIntersecting;
+      if (heroVisible && tabVisible && !frameId) frameId = requestAnimationFrame(render);
+      else if (!heroVisible && frameId) { cancelAnimationFrame(frameId); frameId = 0; }
+    });
+    const onVisibilityChange = () => {
+      tabVisible = !document.hidden;
+      if (tabVisible && heroVisible && !frameId) frameId = requestAnimationFrame(render);
+      else if (!tabVisible && frameId) { cancelAnimationFrame(frameId); frameId = 0; }
+    };
+    visibilityObserver.observe(canvas.parentElement || canvas);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     frameId = requestAnimationFrame(render);
 
     return () => {
       disposed = true;
       cancelAnimationFrame(frameId);
       observer.disconnect();
+      visibilityObserver.disconnect();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       canvas.parentElement?.removeEventListener("pointermove", onPointerMove);
       geometry.remove();
       program.remove();

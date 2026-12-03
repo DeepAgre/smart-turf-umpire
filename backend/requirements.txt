@@ -1,8 +1,5 @@
 fastapi
 uvicorn
 python-multipart
-opencv-python<4.12
-numpy>=1.23,<2
-ultralytics
 imageio-ffmpeg
 yt-dlp

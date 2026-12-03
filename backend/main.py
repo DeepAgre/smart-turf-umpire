@@ -5,11 +5,13 @@ import math
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from schemas import CallLabel, UmpireDecisionInput
-from store import DECISIONS_LOG, REVIEWS_DB, now_iso, run_cv_model_on_clip
+from store import DECISIONS_LOG, REVIEWS_DB, now_iso
 
 BASE_DIR = Path(__file__).resolve().parent
 CLIPS_DIR = BASE_DIR / "storage" / "clips"
@@ -27,20 +29,38 @@ def normalize_clip(source_path: Path, output_path: Path, start_sec: float, durat
         ) from exc
 
     command = [
-        imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", "-fflags", "+genpts",
+        imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", "-fflags", "+genpts+igndts+discardcorrupt",
         "-i", str(source_path), "-ss", str(max(0, start_sec)), "-t", str(duration_sec),
         "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k",
+        "-c:a", "aac", "-b:a", "128k", "-max_interleave_delta", "0",
         "-movflags", "+faststart", str(output_path),
     ]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=180)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=1800)
     if result.returncode != 0 or not output_path.exists() or output_path.stat().st_size == 0:
         raise HTTPException(status_code=422, detail="The recorded clip could not be repaired for playback.")
+    probe = subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(output_path), "-f", "null", "-"],
+        capture_output=True, text=True, timeout=1800,
+    )
+    if probe.returncode != 0:
+        output_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail="The extracted clip failed its playback integrity check.")
+    # Detect short encodes before returning a file that would appear to stop mid playback.
+    inspect = subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-i", str(output_path), "-f", "null", "-"],
+        capture_output=True, text=True, timeout=1800,
+    )
+    match = re.search(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", inspect.stderr)
+    if match:
+        actual_duration = int(match.group(1)) * 3600 + int(match.group(2)) * 60 + float(match.group(3))
+        if actual_duration + 0.25 < duration_sec:
+            output_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=422, detail=f"The source only contains {actual_duration:.1f} seconds of playable video in the selected range ({duration_sec:.1f} seconds requested). Please choose another range or record again.")
 
 
 def build_review_record(review_id, clip_path, clip_filename, session_code, camera_id,
                         camera_label, review_type, duration_sec, delivery_number,
-                        delivery_label, cv_out, source_start_sec=0, source_end_sec=None):
+                        delivery_label, source_start_sec=0, source_end_sec=None):
     record = {
         "review_id": review_id,
         "session_code": session_code.upper(),
@@ -55,15 +75,7 @@ def build_review_record(review_id, clip_path, clip_filename, session_code, camer
         "source_end_sec": source_end_sec if source_end_sec is not None else source_start_sec + duration_sec,
         "clip_filename": clip_filename,
         "clip_url": f"/media/clips/{clip_filename}",
-        "predicted_clip_url": f"/media/clips/{cv_out['predicted_clip_filename']}",
         "clip_path": str(clip_path),
-        "ai_suggestion": cv_out["ai_suggestion"],
-        "confidence": cv_out["confidence"],
-        "summary_reason": cv_out["summary_reason"],
-        "ball_detections": cv_out["metrics"]["ball_detections"],
-        "wide_offset": cv_out["metrics"]["wide_line_offset"],
-        "batter_shift": cv_out["metrics"]["batter_shift"],
-        "metrics": cv_out["metrics"],
         "created_at": now_iso(),
     }
     REVIEWS_DB[review_id] = record
@@ -82,24 +94,44 @@ app.add_middleware(
 app.mount("/media/clips", StaticFiles(directory=str(CLIPS_DIR)), name="clips")
 
 
-def analyze_and_annotate(review_id: str, clip_path: Path, duration_sec: float, review_type: str):
-    annotated_source = CLIPS_DIR / f"{review_id}_tracked.avi"
-    predicted_filename = f"{review_id}_predicted.mp4"
-    predicted_path = CLIPS_DIR / predicted_filename
-    try:
-        cv_out = run_cv_model_on_clip(
-            str(clip_path), review_type, duration_sec, str(annotated_source)
-        )
-        normalize_clip(annotated_source, predicted_path, 0, duration_sec)
-        cv_out["predicted_clip_filename"] = predicted_filename
-        return cv_out
-    finally:
-        annotated_source.unlink(missing_ok=True)
-
-
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.post("/api/clips/extract")
+async def extract_clip(
+    start_sec: float = Form(...),
+    end_sec: float = Form(...),
+    clip: UploadFile = File(...),
+):
+    if start_sec < 0 or end_sec <= start_sec:
+        raise HTTPException(status_code=400, detail="Choose a valid clip range.")
+    content = await clip.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="The camera recording is empty.")
+
+    clip_id = uuid.uuid4().hex
+    source_path = CLIPS_DIR / f"extract_{clip_id}_source.webm"
+    output_path = CLIPS_DIR / f"extract_{clip_id}.mp4"
+    source_path.write_bytes(content)
+    try:
+        normalize_clip(source_path, output_path, start_sec, end_sec - start_sec)
+    except Exception:
+        source_path.unlink(missing_ok=True)
+        output_path.unlink(missing_ok=True)
+        raise
+
+    def remove_temp_files():
+        source_path.unlink(missing_ok=True)
+        output_path.unlink(missing_ok=True)
+
+    return FileResponse(
+        output_path,
+        media_type="video/mp4",
+        filename=f"turf-clip-{clip_id}.mp4",
+        background=BackgroundTask(remove_temp_files),
+    )
 
 
 @app.post("/api/reviews/from-live")
@@ -132,14 +164,9 @@ async def create_review_from_live(
     normalize_clip(source_path, clip_path, clip_start_sec, duration_sec)
     source_path.unlink(missing_ok=True)
 
-    try:
-        cv_out = analyze_and_annotate(review_id, clip_path, duration_sec, review_type)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
     return build_review_record(
         review_id, clip_path, clip_filename, session_code, camera_id, camera_label,
-        review_type, duration_sec, delivery_number, delivery_label, cv_out,
+        review_type, duration_sec, delivery_number, delivery_label,
     )
 
 
@@ -212,14 +239,10 @@ def create_review_from_youtube(
         for path in CLIPS_DIR.glob(f"{review_id}_youtube*"):
             path.unlink(missing_ok=True)
 
-    try:
-        cv_out = analyze_and_annotate(review_id, clip_path, duration_sec, review_type)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return build_review_record(
         review_id, clip_path, clip_filename, session_code, "youtube",
         "YouTube match video", review_type, duration_sec, delivery_number,
-        delivery_label, cv_out, source_start_sec=start_sec, source_end_sec=end_sec,
+        delivery_label, source_start_sec=start_sec, source_end_sec=end_sec,
     )
 
 
@@ -280,20 +303,17 @@ async def create_review_from_upload(
     clip_path = CLIPS_DIR / clip_filename
     try:
         normalize_clip(source_path, clip_path, start_sec, clip_duration_sec)
-        cv_out = analyze_and_annotate(review_id, clip_path, clip_duration_sec, review_type)
+        pass
     except HTTPException:
         clip_path.unlink(missing_ok=True)
         raise
-    except RuntimeError as exc:
-        clip_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
     finally:
         source_path.unlink(missing_ok=True)
 
     return build_review_record(
         review_id, clip_path, clip_filename, session_code, "upload",
         "Uploaded video", review_type, clip_duration_sec, delivery_number,
-        delivery_label, cv_out, source_start_sec=start_sec, source_end_sec=end_sec,
+        delivery_label, source_start_sec=start_sec, source_end_sec=end_sec,
     )
 
 
@@ -303,7 +323,7 @@ def save_decision(review_id: str, payload: UmpireDecisionInput):
     if not review:
         raise HTTPException(status_code=404, detail="Review not found")
 
-    ai_call: CallLabel = review["ai_suggestion"]
+    ai_call: CallLabel = "INCONCLUSIVE"
     if payload.decision_mode == "USE_AI":
         final_call: CallLabel = ai_call
     elif payload.decision_mode == "INCONCLUSIVE":
