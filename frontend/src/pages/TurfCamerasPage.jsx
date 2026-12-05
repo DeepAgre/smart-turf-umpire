@@ -9,7 +9,7 @@ export default function TurfCamerasPage({ session, onExit, onOpenReview }) {
     trimSource,
     videoDevices, liveMap, recMap, bannerMsg, running, cardRefs, videoRefs,
     cleanupAll, startCamera, startRecording, stopCamera, toggleCameraFullscreen,
-    handleAddCamera, handleRemoveCamera, handleRunAnalysis, handleStopRecording, handleStopAndTrim, displayedCameras,
+    handleAddCamera, handleRemoveCamera, handleExtractClip, handleStopRecording, handleStopAndTrim, displayedCameras,
     handleLoadLocalMedia,
   } = useCameras(session, onOpenReview);
   const trimVideoUrl = useMemo(() => trimSource ? URL.createObjectURL(trimSource.blob) : "", [trimSource]);
@@ -146,7 +146,10 @@ export default function TurfCamerasPage({ session, onExit, onOpenReview }) {
                           ref={trimVideoRef}
                           playsInline
                           src={trimVideoUrl}
-                          onLoadedMetadata={(event) => { event.currentTarget.currentTime = clipStartSec; setTrimPlayheadSec(clipStartSec); }}
+                          onLoadedMetadata={(event) => {
+                            event.currentTarget.currentTime = clipStartSec;
+                            setTrimPlayheadSec(clipStartSec);
+                          }}
                           onTimeUpdate={(event) => {
                             setTrimPlayheadSec(event.currentTarget.currentTime);
                             if (event.currentTarget.currentTime >= clipEndSec) {
@@ -365,11 +368,10 @@ export default function TurfCamerasPage({ session, onExit, onOpenReview }) {
             >
               Select a review type, choose a camera, and extract the exact recorded moment.
             </p>
-
             <div style={{ marginBottom: 14 }}>
               <label className="btn" style={{ display: "inline-block", marginBottom: 10 }}>
                 Load computer video
-                <input type="file" accept="video/*" hidden onChange={(e) => handleLoadLocalMedia(e.target.files?.[0])} />
+                <input type="file" accept="video/*" hidden onChange={(e) => { const file = e.target.files?.[0]; handleLoadLocalMedia(file); e.target.value = ""; }} />
               </label>
               <div className="control-label">
                 Review type
@@ -400,11 +402,9 @@ export default function TurfCamerasPage({ session, onExit, onOpenReview }) {
                   </div>
                 </button>
               </div>
-              {reviewType === "NO_BALL" && (
-                <p style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 8 }}>
-                  No-ball review selected. The extracted clip is presented for a manual umpire call.
-                </p>
-              )}
+              <p style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 8 }}>
+                Review the extracted clip and record the umpire's call manually.
+              </p>
             </div>
 
             <div style={{ marginBottom: 14 }}>
@@ -416,7 +416,7 @@ export default function TurfCamerasPage({ session, onExit, onOpenReview }) {
                   </button>
                 ))}
               </div>
-              <p style={{ fontSize: 11, color: "var(--text-muted)" }}>Start Live, then Record. Stop Recording to open its playback line and trim handles; the live feed can stay on.</p>
+              <p style={{ fontSize: 11, color: "var(--text-muted)" }}>Load a local video or record a camera feed, trim the delivery, then extract that exact range.</p>
 
               <div className="delivery-fields">
                 <div className="delivery-serial">Delivery #{deliveryNumber}</div>
@@ -437,11 +437,16 @@ export default function TurfCamerasPage({ session, onExit, onOpenReview }) {
               type="button"
               className="btn btn-primary"
               style={{ width: "100%", padding: 11 }}
-              onClick={handleRunAnalysis}
-              disabled={running || !trimSource || trimSource.cameraId !== clipCameraId}
+              onClick={handleExtractClip}
+              disabled={running || !trimSource || trimSource.cameraId !== clipCameraId || clipEndSec - clipStartSec < 1}
             >
-              {running ? "Extracting clip…" : trimSource?.cameraId === clipCameraId ? "Extract Selected Clip & Open Review →" : "Load video or stop camera to trim"}
+              {running ? bannerMsg || "Extracting clip…" : trimSource?.cameraId === clipCameraId ? "Extract Selected Clip →" : "Load video or stop camera to trim"}
             </button>
+            {trimSource && clipEndSec - clipStartSec < 1 && (
+              <p style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 0 }}>
+                Select at least one second of video to extract a review clip.
+              </p>
+            )}
           </aside>
         </div>
       </main>
@@ -460,12 +465,12 @@ function ClipTrimLine({ duration, start, end, playhead, onStartChange, onEndChan
         <input
           type="range" min="0" max={scale} step="1" value={startPoint}
           aria-label="Clip start point"
-          onChange={(event) => onStartChange(Math.max(0, Math.min(Number(event.target.value) / scale * safeDuration, end - 0.1)))}
+          onChange={(event) => onStartChange(Math.max(0, Math.min(Number(event.target.value) / scale * safeDuration, end - 1)))}
         />
         <input
           type="range" min="0" max={scale} step="1" value={endPoint}
           aria-label="Clip end point"
-          onChange={(event) => onEndChange(Math.min(safeDuration, Math.max(Number(event.target.value) / scale * safeDuration, start + 0.1)))}
+          onChange={(event) => onEndChange(Math.min(safeDuration, Math.max(Number(event.target.value) / scale * safeDuration, start + 1)))}
         />
         <input
           className="clip-playhead-range"

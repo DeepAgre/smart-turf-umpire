@@ -1,6 +1,6 @@
 # Smart Turf Umpire
 
-A camera and clip review application prepared for external model integration. The frontend supports live camera setup, recording, local video loading, clip trimming, playback, YouTube segment extraction, manual umpire decisions, and session logs. Model inference and prediction assets have been removed.
+A camera and clip review application for live camera setup, DroidCam feeds, local video loading, clip trimming, playback, manual umpire decisions, and session logs.
 
 ## Run locally (Windows)
 
@@ -21,6 +21,10 @@ npm run dev
 ```
 
 Clip extraction and playback use the bundled FFmpeg executable provided by `imageio-ffmpeg`. YouTube segments use `yt-dlp`; some broadcasts restrict downloads.
+
+## Extract and review a clip
+
+In a review session, connect a camera (including DroidCam) or load a local recording. Record a live feed if needed, select the camera, set the trim points, and choose `Extract Selected Clip`. The backend repairs and validates the selected range as a browser-ready MP4. The review screen includes a clearly labeled hardcoded demo suggestion (it does not run a model); the umpire can accept or override it, add an optional note, and finalize the review to save it to the session log.
 
 ## Office Wi-Fi demo (Windows)
 

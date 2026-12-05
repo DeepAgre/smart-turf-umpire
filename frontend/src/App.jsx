@@ -5,7 +5,7 @@ import ReviewStudioPage from "./pages/ReviewStudioPage";
 import RlLogsPage from "./pages/RlLogsPage";
 import { useLogs } from "./hooks/useLogs";
 import { useReview } from "./hooks/useReview";
-import CricketPreloader from "./components/CricketPreloader";
+import HomePageLoader from "./components/HomePageLoader";
 import SessionTransition from "./components/SessionTransition";
 import { expoOut, scrollConfig } from "./scroll.config";
 
@@ -227,7 +227,7 @@ export default function App() {
         <section className="ticker" aria-label="Detection and review process">
           <div className="ticker-track">
             {[0, 1].map((copy) => <div className="ticker-group" key={copy} aria-hidden={copy === 1}>
-              <span>BALL DETECTION <i>+</i></span><span>LIVE OBJECT TRACKING <i>+</i></span><span>CREASE CROSSING CHECK <i>+</i></span><span>WIDE LINE REVIEW <i>+</i></span><span>FRONT-FOOT CHECK <i>+</i></span><span>MANUAL CLIP EXTRACTION <i>+</i></span><span>HUMAN FINAL CALL <i>+</i></span><span>DECISION LOGGED <i>+</i></span>
+            <span>LIVE CAMERA FEEDS <i>+</i></span><span>DROIDCAM SETUP <i>+</i></span><span>CLIP TRIMMING <i>+</i></span><span>EXACT RANGE EXTRACTION <i>+</i></span><span>DELIVERY REPLAY <i>+</i></span><span>HUMAN FINAL CALL <i>+</i></span><span>DECISION LOGGED <i>+</i></span>
             </div>)}
           </div>
         </section>
@@ -243,10 +243,10 @@ export default function App() {
           <div className="pipeline-gallery-shell">
           <div className="pipeline-grid">
             {[
-              ["01", "CAPTURE", "Two or more live angles", "/workspace-background.jpg", "CAM 01 / CAM 02"],
-              ["02", "EXTRACT", "Choose the exact start and end points.", "/session-background.jpg", "MANUAL / IN-MEMORY"],
-              ["03", "ANALYSE", "Check the line. Check the crease.", "/lime-hunter-palette.jpg", "WIDE / NO-BALL"],
-              ["04", "DECIDE", "The umpire makes the call.", "/workspace-pinterest.jpg", "HUMAN / FINAL"],
+              ["01", "CAPTURE", "Connect a camera or load a video.", "/workspace-background.jpg", "CAM 01 / CAM 02"],
+              ["02", "TRIM", "Choose the exact start and end points.", "/session-background.jpg", "FRAME / ACCURATE"],
+              ["03", "REPLAY", "Review the extracted delivery clip.", "/lime-hunter-palette.jpg", "SOURCE / VIDEO"],
+              ["04", "DECIDE", "The umpire records the call.", "/workspace-pinterest.jpg", "HUMAN / FINAL"],
             ].map(([num, title, copy, image, label]) => <article className="pipeline-card" key={num} data-panel={num}>
               <div className="pipeline-art"><div className="pipeline-image" style={{ "--panel-image": `url('${image}')` }} /><span className="pipeline-number">{num}</span><span className="micro art-label">{label}</span><span className="viewfinder" /></div>
               <div className="pipeline-caption"><h3>{title}</h3><p>{copy}</p><span className="micro">PROCESS / {num}</span></div>
@@ -261,7 +261,7 @@ export default function App() {
             <div><span className="micro">MATCH REVIEWS / DEMO</span><strong><CountUp value={1284} />+</strong><small>ILLUSTRATIVE TOTAL</small></div>
             <div><span className="micro">TURF PARTNERS / DEMO</span><strong><CountUp value={26} /></strong><small>DEMO NETWORK</small></div>
             <div><span className="micro">DECISIONS RECORDED / DEMO</span><strong><CountUp value={4920} />+</strong><small>ILLUSTRATIVE TOTAL</small></div>
-            <div><span className="micro">CALL OUTCOMES</span><strong><CountUp value={4} /></strong><small>WIDE / NO-BALL / FAIR / INCONCLUSIVE</small></div>
+            <div><span className="micro">CALL OUTCOMES</span><strong><CountUp value={3} /></strong><small>WIDE / NO-BALL / FAIR</small></div>
           </div>
           <p className="record-disclaimer micro">DEMO COUNTERS ONLY / NOT VERIFIED LIVE CUSTOMER OR MATCH TOTALS</p>
         </section>
@@ -281,7 +281,7 @@ export default function App() {
 
   return <>
     <div className="scroll-progress-line" ref={scrollProgressRef} aria-hidden="true" />
-    {!preloaded && <CricketPreloader onStartMotion={pauseForPreloader} onReveal={revealHome} onFinish={finishPreloader} />}
+    {!preloaded && !sessionView && <HomePageLoader onStartMotion={pauseForPreloader} onReveal={revealHome} onFinish={finishPreloader} />}
     <SessionTransition ref={transitionRef} />
     <div className="app-home-view" hidden={Boolean(sessionView)}>{homeView}</div>
     <div className="app-session-view" hidden={!sessionView}>{sessionView}</div>

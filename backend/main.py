@@ -10,7 +10,7 @@ from starlette.background import BackgroundTask
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from schemas import CallLabel, UmpireDecisionInput
+from schemas import UmpireDecisionInput
 from store import DECISIONS_LOG, REVIEWS_DB, now_iso
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -19,7 +19,7 @@ CLIPS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def normalize_clip(source_path: Path, output_path: Path, start_sec: float, duration_sec: float) -> None:
-    """Remux fragmented MediaRecorder WebM into an indexed, browser-friendly MP4."""
+    """Re-encode a selected source range as an indexed, browser-friendly MP4."""
     try:
         import imageio_ffmpeg
     except ImportError as exc:
@@ -45,15 +45,18 @@ def normalize_clip(source_path: Path, output_path: Path, start_sec: float, durat
     if probe.returncode != 0:
         output_path.unlink(missing_ok=True)
         raise HTTPException(status_code=422, detail="The extracted clip failed its playback integrity check.")
-    # Detect short encodes before returning a file that would appear to stop mid playback.
+    # Prefer the MP4 container duration; decoder progress can stop one frame
+    # short of that value and its earlier updates are not the clip duration.
     inspect = subprocess.run(
         [imageio_ffmpeg.get_ffmpeg_exe(), "-i", str(output_path), "-f", "null", "-"],
         capture_output=True, text=True, timeout=1800,
     )
-    match = re.search(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", inspect.stderr)
-    if match:
+    progress_times = list(re.finditer(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", inspect.stderr))
+    duration_match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", inspect.stderr)
+    if progress_times or duration_match:
+        match = duration_match or progress_times[-1]
         actual_duration = int(match.group(1)) * 3600 + int(match.group(2)) * 60 + float(match.group(3))
-        if actual_duration + 0.25 < duration_sec:
+        if actual_duration + 0.05 < duration_sec:
             output_path.unlink(missing_ok=True)
             raise HTTPException(status_code=422, detail=f"The source only contains {actual_duration:.1f} seconds of playable video in the selected range ({duration_sec:.1f} seconds requested). Please choose another range or record again.")
 
@@ -249,6 +252,8 @@ def create_review_from_youtube(
 @app.post("/api/reviews/from-upload")
 async def create_review_from_upload(
     session_code: str = Form("TURF-A"),
+    camera_id: str = Form("upload"),
+    camera_label: str = Form("Uploaded video"),
     review_type: str = Form("WIDE_BALL"),
     delivery_number: int = Form(1),
     delivery_label: str = Form(""),
@@ -271,50 +276,38 @@ async def create_review_from_upload(
     if len(content) > max_upload_bytes:
         raise HTTPException(status_code=413, detail="Video uploads must be smaller than 500 MB.")
 
-    try:
-        import cv2
-    except ImportError as exc:
-        raise HTTPException(status_code=503, detail="Install backend/requirements.txt to decode uploaded videos.") from exc
+    if not math.isfinite(start_sec) or not math.isfinite(end_sec) or start_sec < 0 or end_sec <= start_sec:
+        raise HTTPException(status_code=400, detail="Choose a valid timestamp range.")
+    clip_duration_sec = end_sec - start_sec
+    if clip_duration_sec < 1 or clip_duration_sec > 600:
+        raise HTTPException(status_code=400, detail="The selected clip range must be between 1 second and 10 minutes.")
 
     review_id = f"rev_{uuid.uuid4().hex[:8]}"
     source_path = CLIPS_DIR / f"{review_id}_upload{extension}"
     source_path.write_bytes(content)
-    cap = cv2.VideoCapture(str(source_path))
-    if not cap.isOpened():
-        source_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=422, detail="The selected file is not a readable video.")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 0
-    frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
-    cap.release()
-    duration_sec = frame_count / fps if fps > 0 else 0
-    if duration_sec < 1 or duration_sec > 600:
-        source_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=400, detail="Video duration must be between 1 second and 10 minutes.")
-    if start_sec < 0 or end_sec <= start_sec or end_sec > duration_sec + 0.05:
-        source_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=400, detail=f"Choose a valid timestamp range within the uploaded video's {duration_sec:.1f} seconds.")
-
-    clip_duration_sec = end_sec - start_sec
-    if clip_duration_sec < 1 or clip_duration_sec > 600:
-        source_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=400, detail="The selected clip range must be between 1 second and 10 minutes.")
-
     clip_filename = f"{review_id}_{math.ceil(clip_duration_sec)}s.mp4"
     clip_path = CLIPS_DIR / clip_filename
     try:
         normalize_clip(source_path, clip_path, start_sec, clip_duration_sec)
-        pass
-    except HTTPException:
+    except Exception:
         clip_path.unlink(missing_ok=True)
         raise
     finally:
         source_path.unlink(missing_ok=True)
 
     return build_review_record(
-        review_id, clip_path, clip_filename, session_code, "upload",
-        "Uploaded video", review_type, clip_duration_sec, delivery_number,
+        review_id, clip_path, clip_filename, session_code, camera_id,
+        camera_label, review_type, clip_duration_sec, delivery_number,
         delivery_label, source_start_sec=start_sec, source_end_sec=end_sec,
     )
+
+
+@app.get("/api/reviews/{review_id}")
+def get_review(review_id: str):
+    review = REVIEWS_DB.get(review_id)
+    if not review:
+        raise HTTPException(status_code=404, detail="Review not found")
+    return review
 
 
 @app.post("/api/reviews/{review_id}/decision")
@@ -322,16 +315,8 @@ def save_decision(review_id: str, payload: UmpireDecisionInput):
     review = REVIEWS_DB.get(review_id)
     if not review:
         raise HTTPException(status_code=404, detail="Review not found")
-
-    ai_call: CallLabel = "INCONCLUSIVE"
-    if payload.decision_mode == "USE_AI":
-        final_call: CallLabel = ai_call
-    elif payload.decision_mode == "INCONCLUSIVE":
-        final_call = "INCONCLUSIVE"
-    else:
-        if not payload.final_call:
-            raise HTTPException(status_code=400, detail="final_call required for OVERRIDE_AI")
-        final_call = payload.final_call
+    if payload.decision_mode == "USE_SUGGESTION" and payload.final_call != payload.ai_suggestion:
+        raise HTTPException(status_code=400, detail="Using the suggestion requires the suggested call as the final call.")
 
     entry = {
         "review_id": review_id,
@@ -344,13 +329,12 @@ def save_decision(review_id: str, payload: UmpireDecisionInput):
         "clip_filename": review["clip_filename"],
         "clip_url": review["clip_url"],
         "clip_path": review["clip_path"],
-        "ai_suggestion": ai_call,
+        "ai_suggestion": payload.ai_suggestion,
+        "suggestion_source": "hardcoded_demo",
         "decision_mode": payload.decision_mode,
-        "final_call": final_call,
-        "agreed_with_ai": final_call == ai_call,
-        "training_eligible": final_call != "INCONCLUSIVE",
+        "final_call": payload.final_call,
         "notes": payload.notes,
-        "decided_at": now_iso(),
+        "timestamp": now_iso(),
     }
 
     DECISIONS_LOG.insert(0, entry)

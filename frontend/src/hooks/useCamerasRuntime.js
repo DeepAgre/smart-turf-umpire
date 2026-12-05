@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useCameraSettings } from "./useCameras";
+import { extractSelectedClip } from "../services/api";
 
 function getVideoDuration(blob, fallbackDuration) {
   return new Promise((resolve, reject) => {
@@ -328,34 +329,26 @@ export function useCameras(session, onOpenReview) {
     }
   }
 
-  async function handleRunAnalysis() {
+  async function handleExtractClip() {
     setRunning(true);
     setBannerMsg("");
     try {
       if (!trimSource || trimSource.cameraId !== clipCameraId) throw new Error("Load media or stop a live camera to open its clip trimming controls.");
-      if (clipStartSec < 0 || clipEndSec <= clipStartSec || clipEndSec > trimSource.duration) throw new Error("Drag the trim points to select the clip you want.");
+      if (clipStartSec < 0 || clipEndSec - clipStartSec < 1 || clipEndSec > trimSource.duration) throw new Error("Select at least one second of video to extract a clip.");
       const selectedCam = cameras.find((c) => c.camera_id === clipCameraId);
-      const clipDurationSec = clipEndSec - clipStartSec;
-      const review = {
-        review_id: `clip_${Date.now()}`,
+      setBannerMsg("Extracting selected clip…");
+      const review = await extractSelectedClip({
+        videoFile: trimSource.blob,
+        filename: localMediaFile?.name || `camera-${clipCameraId}.webm`,
         session_code: session.session_code,
         camera_id: localMediaFile ? "upload" : clipCameraId,
         camera_label: localMediaFile?.name || selectedCam?.label || clipCameraId,
         review_type: reviewType,
-        duration_sec: clipDurationSec,
-        delivery_id: `delivery_${deliveryNumber}`,
+        start_sec: clipStartSec,
+        end_sec: clipEndSec,
         delivery_number: deliveryNumber,
         delivery_label: deliveryLabel.trim(),
-        clip_start_sec: clipStartSec,
-        clip_end_sec: clipEndSec,
-        clipBlob: trimSource.blob,
-        ai_suggestion: "INCONCLUSIVE",
-        confidence: null,
-        summary_reason: "Manual clip extracted. Complete the review and final umpire decision.",
-        ball_detections: "Not analyzed",
-        wide_offset: "Not analyzed",
-        batter_shift: "Not analyzed",
-      };
+      });
 
       const nextDeliveryNumber = deliveryNumber + 1;
       setDeliveryNumber(nextDeliveryNumber);
@@ -396,9 +389,10 @@ export function useCameras(session, onOpenReview) {
     cameras, setCameras, viewMode, setViewMode, reviewType, setReviewType,
     clipStartSec, setClipStartSec, clipEndSec, setClipEndSec,
     clipCameraId, setClipCameraId, deliveryNumber, setDeliveryNumber, deliveryLabel, setDeliveryLabel,
+    localMediaFile,
     trimSource,
     videoDevices, liveMap, recMap, bannerMsg, setBannerMsg, running, cardRefs, videoRefs,
     refreshDevices, stopRecording, stopCamera, cleanupAll, startCamera, startRecording, toggleCameraFullscreen,
-    handleAddCamera, handleRemoveCamera, handleRunAnalysis, handleStopRecording, handleStopAndTrim, displayedCameras, selectedClipCam, handleLoadLocalMedia,
+    handleAddCamera, handleRemoveCamera, handleExtractClip, handleStopRecording, handleStopAndTrim, displayedCameras, selectedClipCam, handleLoadLocalMedia,
   };
 }

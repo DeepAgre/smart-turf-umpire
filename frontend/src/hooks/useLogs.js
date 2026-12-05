@@ -6,9 +6,9 @@ export function useLogs() {
   const clearLogs = useCallback(() => setLogs([]), []);
   const stats = useMemo(() => ({
     count: logs.length,
-    agreed: logs.filter((row) => row.agreed_with_ai).length,
-    overrides: logs.filter((row) => row.decision_mode === "OVERRIDE_AI").length,
-    eligible: logs.filter((row) => row.training_eligible).length,
+    fair: logs.filter((row) => row.final_call === "FAIR_DELIVERY").length,
+    wides: logs.filter((row) => row.final_call === "WIDE_BALL").length,
+    noBalls: logs.filter((row) => row.final_call === "NO_BALL").length,
   }), [logs]);
   return { logs, addLog, clearLogs, stats };
 }

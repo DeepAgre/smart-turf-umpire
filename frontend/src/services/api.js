@@ -27,49 +27,27 @@ export async function validateSessionCode(code) {
 }
 
 export async function startReviewJob(payload) {
-  const fallback = {
-    review_id: `rev_${Date.now()}`,
-    ...payload,
-    ai_suggestion: "INCONCLUSIVE",
-    confidence: null,
-    summary_reason: "Model output is unavailable. The umpire makes the final call.",
-    ball_detections: "Not available",
-    wide_offset: "Not available",
-    batter_shift: "Not available",
-  };
+  if (!payload.clipBlob) throw new Error("Record or load a video before creating a review.");
+  const formData = new FormData();
+  formData.append("session_code", payload.session_code || "TURF-A");
+  formData.append("camera_id", payload.camera_id || "cam_1");
+  formData.append("camera_label", payload.camera_label || "Camera 1");
+  formData.append("review_type", payload.review_type || "WIDE_BALL");
+  formData.append("duration_sec", String(payload.duration_sec || 30));
+  formData.append("delivery_number", String(payload.delivery_number || 1));
+  formData.append("delivery_label", payload.delivery_label || "");
+  formData.append("clip_start_sec", String(payload.clip_start_sec || 0));
+  formData.append("clip", payload.clipBlob, `clip_${payload.duration_sec || 30}s.webm`);
 
-  try {
-    if (!payload.clipBlob) return fallback;
-
-    const formData = new FormData();
-    formData.append("session_code", payload.session_code || "TURF-A");
-    formData.append("camera_id", payload.camera_id || "cam_1");
-    formData.append("camera_label", payload.camera_label || "Camera 1");
-    formData.append("review_type", payload.review_type || "WIDE_BALL");
-    formData.append("duration_sec", String(payload.duration_sec || 30));
-    formData.append("delivery_number", String(payload.delivery_number || 1));
-    formData.append("delivery_label", payload.delivery_label || "");
-    formData.append("clip_start_sec", String(payload.clip_start_sec || 0));
-    formData.append(
-      "clip",
-      payload.clipBlob,
-      `clip_${payload.duration_sec || 30}s.webm`
-    );
-
-    const res = await fetch(`${API_BASE}/api/reviews/from-live`, {
-      method: "POST",
-      body: formData,
-    });
-    if (!res.ok) {
-      const error = await res.json().catch(() => ({}));
-      throw new Error(error.detail || "The clip could not be processed by the review server.");
-    }
-
-    const data = await res.json();
-    return { ...fallback, ...data, clipBlob: payload.clipBlob };
-  } catch (error) {
-    throw error;
+  const response = await fetch(`${API_BASE}/api/reviews/from-live`, {
+    method: "POST",
+    body: formData,
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.detail || "The clip could not be processed by the review server.");
   }
+  return response.json();
 }
 
 export async function startYouTubeReviewJob(payload) {
@@ -96,10 +74,14 @@ export async function startYouTubeReviewJob(payload) {
   return response.json();
 }
 
-export async function startUploadedReviewJob(payload) {
+export async function extractSelectedClip(payload) {
+  const file = payload.videoFile || payload.clipBlob;
+  if (!file) throw new Error("Load or record a video before extracting a clip.");
   const formData = new FormData();
-  formData.append("clip", payload.videoFile, payload.videoFile.name);
+  formData.append("clip", file, payload.filename || payload.videoFile?.name || "delivery.webm");
   formData.append("session_code", payload.session_code || "TURF-A");
+  formData.append("camera_id", payload.camera_id || "upload");
+  formData.append("camera_label", payload.camera_label || payload.filename || "Uploaded video");
   formData.append("review_type", payload.review_type || "WIDE_BALL");
   formData.append("delivery_number", String(payload.delivery_number || 1));
   formData.append("delivery_label", payload.delivery_label || "");
@@ -112,7 +94,7 @@ export async function startUploadedReviewJob(payload) {
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(error.detail || "Could not analyze the uploaded video.");
+    throw new Error(error.detail || "Could not extract the selected clip.");
   }
   return response.json();
 }
@@ -120,15 +102,14 @@ export async function startUploadedReviewJob(payload) {
 export async function saveUmpireDecision(reviewId, payload) {
   // Camera clips are trimmed in-browser and logged in the active session; no server review record exists for these local clip IDs.
   if (reviewId.startsWith("clip_")) return { review_id: reviewId, ...payload };
-  try {
-    const res = await fetch(`${API_BASE}/api/reviews/${reviewId}/decision`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (res.ok) return await res.json();
-  } catch {
-    // Fallback when offline
+  const response = await fetch(`${API_BASE}/api/reviews/${reviewId}/decision`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.detail || "Could not save the umpire decision.");
   }
-  return { review_id: reviewId, ...payload };
+  return response.json();
 }

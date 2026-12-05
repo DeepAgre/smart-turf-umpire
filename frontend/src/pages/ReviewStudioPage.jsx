@@ -1,12 +1,26 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { API_BASE, saveUmpireDecision } from "../services/api";
 
+const DEMO_AI_SUGGESTIONS = {
+  WIDE_BALL: "WIDE_BALL",
+  NO_BALL: "NO_BALL",
+};
+
+function callLabel(call) {
+  return call.replace(/_/g, " ");
+}
+
 function displayTimestamp(seconds) {
   const wholeSeconds = Math.max(0, Math.floor(seconds || 0));
   const hours = String(Math.floor(wholeSeconds / 3600)).padStart(2, "0");
   const minutes = String(Math.floor((wholeSeconds % 3600) / 60)).padStart(2, "0");
   const remainder = String(wholeSeconds % 60).padStart(2, "0");
   return `${hours}:${minutes}:${remainder}`;
+}
+
+function mediaUrl(path) {
+  if (!path) return "";
+  return /^(blob:|data:|https?:)/.test(path) ? path : new URL(path, API_BASE).toString();
 }
 
 export default function ReviewStudioPage({
@@ -17,145 +31,79 @@ export default function ReviewStudioPage({
   onBackToCameras,
 }) {
   const review = reviewFallback;
-  const videoSrc = useMemo(() => {
-    const clipUrl = review?.clip_url;
-    if (clipUrl) return /^(blob:|data:|https?:)/.test(clipUrl) ? clipUrl : new URL(clipUrl, API_BASE).toString();
-    return review?.clipBlob ? URL.createObjectURL(review.clipBlob) : null;
-  }, [review]);
-  const predictedVideoSrc = useMemo(() => {
-    return null;
-  }, [review]);
-  const [isPlaying, setIsPlaying] = useState(false);
   const [playhead, setPlayhead] = useState(0);
-  const [clipWindow, setClipWindow] = useState({
-    start: review.clip_start_sec || 0,
-    end: (review.clip_start_sec || 0) + review.duration_sec,
-  });
-  const [speed, setSpeed] = useState(1.0);
-  const [decisionMode, setDecisionMode] = useState("USE_AI");
-  const [overrideCall, setOverrideCall] = useState("FAIR_DELIVERY");
+  const [duration, setDuration] = useState(Number(reviewFallback.duration_sec) || 0);
+  const [speed, setSpeed] = useState(1);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [decisionMode, setDecisionMode] = useState("");
+  const [manualCall, setManualCall] = useState("");
   const [notes, setNotes] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
-  const [fullscreenPane, setFullscreenPane] = useState(null);
-  const [fullscreenFallback, setFullscreenFallback] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [isFinalized, setIsFinalized] = useState(false);
+  const videoRef = useRef(null);
+  const paneRef = useRef(null);
+  const aiSuggestion = DEMO_AI_SUGGESTIONS[review.review_type] || "WIDE_BALL";
+  const finalCall = decisionMode === "USE_SUGGESTION"
+    ? aiSuggestion
+    : decisionMode === "OVERRIDE_SUGGESTION"
+    ? manualCall
+    : "";
 
-  const videoElRef = useRef(null);
-  const predictedVideoRef = useRef(null);
-  const rawPaneRef = useRef(null);
-  const predictedPaneRef = useRef(null);
-  const objectUrlCleanupTimers = useRef(new Map());
-
-  useEffect(() => {
-    const syncFullscreenState = () => {
-      if (document.fullscreenElement === rawPaneRef.current) setFullscreenPane("raw");
-      else if (document.fullscreenElement === predictedPaneRef.current) setFullscreenPane("predicted");
-      else if (!fullscreenFallback) setFullscreenPane(null);
-    };
-    document.addEventListener("fullscreenchange", syncFullscreenState);
-    return () => document.removeEventListener("fullscreenchange", syncFullscreenState);
-  }, [fullscreenFallback]);
+  const videoSrc = useMemo(() => {
+    if (review?.clip_url) return mediaUrl(review.clip_url);
+    return review?.clipBlob ? URL.createObjectURL(review.clipBlob) : "";
+  }, [review]);
 
   useEffect(() => {
-    const exitFallbackFullscreen = (event) => {
-      if (event.key === "Escape" && fullscreenFallback) {
-        setFullscreenFallback(false);
-        setFullscreenPane(null);
-      }
-    };
-    window.addEventListener("keydown", exitFallbackFullscreen);
-    return () => window.removeEventListener("keydown", exitFallbackFullscreen);
-  }, [fullscreenFallback]);
+    if (!videoSrc.startsWith("blob:")) return undefined;
+    return () => URL.revokeObjectURL(videoSrc);
+  }, [videoSrc]);
 
   useEffect(() => {
-    if (!review?.clipBlob || !videoSrc?.startsWith("blob:")) return undefined;
-    const pendingCleanup = objectUrlCleanupTimers.current.get(videoSrc);
-    if (pendingCleanup) {
-      clearTimeout(pendingCleanup);
-      objectUrlCleanupTimers.current.delete(videoSrc);
-    }
-    return () => {
-      // React StrictMode replays effects in development. Delay revocation so its
-      // immediate setup pass can reclaim the same URL before the browser loads it.
-      const timer = setTimeout(() => {
-        URL.revokeObjectURL(videoSrc);
-        objectUrlCleanupTimers.current.delete(videoSrc);
-      }, 1000);
-      objectUrlCleanupTimers.current.set(videoSrc, timer);
-    };
-  }, [review, videoSrc]);
+    if (videoRef.current) videoRef.current.playbackRate = speed;
+  }, [speed, videoSrc]);
 
-  useEffect(() => {
-    if (videoElRef.current) {
-      videoElRef.current.playbackRate = speed;
-    }
-    if (predictedVideoRef.current) predictedVideoRef.current.playbackRate = speed;
-  }, [speed, videoSrc, predictedVideoSrc]);
-
-  function handleTogglePlay() {
-    const el = videoElRef.current;
-    if (!el || !videoSrc) return;
-    if (el.paused) {
-      if (el.currentTime >= clipWindow.end - 0.05) {
-        handleReplay();
-        return;
-      }
-      el.play().catch(() => {});
-      predictedVideoRef.current?.play().catch(() => {});
+  function togglePlayback() {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.paused) {
+      if (video.currentTime >= duration) video.currentTime = 0;
+      video.play().catch(() => setStatusMsg("The extracted clip could not be played."));
     } else {
-      el.pause();
-      predictedVideoRef.current?.pause();
+      video.pause();
     }
   }
 
-  function handleReplay() {
-    const el = videoElRef.current;
-    if (!el || !videoSrc) return;
-    const startAt = clipWindow.start;
-    const replay = () => {
-      el.removeEventListener("seeked", replay);
-      el.playbackRate = speed;
-      el.play().catch(() => {});
-    };
-    el.pause();
-    el.addEventListener("seeked", replay, { once: true });
-    el.currentTime = startAt;
-    if (Math.abs(el.currentTime - startAt) < 0.01) replay();
-    if (predictedVideoRef.current) predictedVideoRef.current.currentTime = startAt;
-    predictedVideoRef.current?.play().catch(() => {});
+  function replay() {
+    const video = videoRef.current;
+    if (!video) return;
+    video.currentTime = 0;
+    video.play().catch(() => setStatusMsg("The extracted clip could not be played."));
   }
 
-  async function handleFullscreen(paneRef, paneName) {
-    const target = paneRef.current;
-    if (!target) return;
+  async function toggleFullscreen() {
+    const pane = paneRef.current;
+    if (!pane) return;
     try {
-      if (document.fullscreenElement === target) await document.exitFullscreen?.();
-      else if (fullscreenFallback && fullscreenPane === paneName) {
-        setFullscreenFallback(false);
-        setFullscreenPane(null);
-      }
-      else {
-        if (document.fullscreenElement) await document.exitFullscreen?.();
-        await target.requestFullscreen?.();
-        if (document.fullscreenElement !== target) {
-          setFullscreenPane(paneName);
-          setFullscreenFallback(true);
-        }
-      }
-    } catch {
-      setFullscreenPane(paneName);
-      setFullscreenFallback(true);
+      if (document.fullscreenElement === pane) await document.exitFullscreen();
+      else await pane.requestFullscreen();
+    } catch (error) {
+      setStatusMsg(error.message || "Fullscreen playback is unavailable.");
     }
   }
 
-  const finalCall =
-    decisionMode === "USE_AI"
-      ? "INCONCLUSIVE"
-      : decisionMode === "INCONCLUSIVE"
-      ? "INCONCLUSIVE"
-      : overrideCall;
+  async function handleConfirmDecision(event) {
+    event.preventDefault();
+    if (!decisionMode) {
+      setStatusMsg("Choose whether to use or override the demo suggestion.");
+      return;
+    }
+    if (!finalCall) {
+      setStatusMsg("Choose the umpire's final call before saving.");
+      return;
+    }
 
-  async function handleConfirmDecision(e) {
-    e.preventDefault();
     const record = {
       review_id: review.review_id,
       session_code: session.session_code,
@@ -164,308 +112,212 @@ export default function ReviewStudioPage({
       duration_sec: review.duration_sec,
       delivery_number: review.delivery_number,
       delivery_label: review.delivery_label,
-      ai_suggestion: "INCONCLUSIVE",
+      ai_suggestion: aiSuggestion,
       decision_mode: decisionMode,
       final_call: finalCall,
-      agreed_with_ai: false,
-      training_eligible: finalCall !== "INCONCLUSIVE",
       notes,
-      timestamp: new Date().toLocaleTimeString(),
     };
 
-    await saveUmpireDecision(review.review_id, record);
-    onDecisionLogged(record);
-    setStatusMsg(
-      `Saved final decision (${finalCall}) and clip log for training/RL.`
-    );
+    setIsSaving(true);
+    setStatusMsg("");
+    try {
+      const saved = await saveUmpireDecision(review.review_id, record);
+      onDecisionLogged(saved);
+      setIsFinalized(true);
+      setStatusMsg(`Review finalized: ${callLabel(finalCall)} added to this session's log.`);
+    } catch (error) {
+      setStatusMsg(error.message || "Could not save the umpire's call.");
+    } finally {
+      setIsSaving(false);
+    }
   }
+
+  const sourceRange = Number.isFinite(Number(review.source_start_sec))
+    && Number.isFinite(Number(review.source_end_sec))
+    && Number(review.source_end_sec) > Number(review.source_start_sec);
 
   return (
     <div className="desk-stage review-stage">
-      <div className="container" style={{ marginBottom: 0, paddingBottom: 0 }}>
-        <button
-          type="button"
-          className="btn"
-          onClick={() => onBackToCameras?.()}
-        >
+      <div className="container">
+        <button type="button" className="btn" onClick={() => onBackToCameras?.()}>
           ← Back to Turf Cameras
         </button>
-        <button className="btn exit-session" type="button" onClick={onExit}>END SESSION</button>
+        <button type="button" className="btn exit-session" onClick={onExit}>
+          END SESSION
+        </button>
       </div>
 
       <main className="container studio-layout">
         <section className="card review-video-card" data-reveal="rise">
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: 8,
-              marginBottom: 12,
-            }}
-          >
-            <strong>
-              {review.camera_id === "upload"
-                ? `Uploaded video · ${review.duration_sec}s`
-                : `${review.camera_label || review.camera_id} · ${Number(review.duration_sec).toFixed(1)}s Clip`}
-            </strong>
-            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-              Review ID: {review.review_id}
-            </span>
+          <div className="match-replay-header">
+            <div>
+              <h2>Delivery replay</h2>
+              <span>{review.camera_label || review.camera_id} · {Number(review.duration_sec).toFixed(1)}s</span>
+            </div>
+            <button type="button" className="btn btn-primary" onClick={replay} disabled={!videoSrc}>
+              Replay Clip
+            </button>
           </div>
+
           {(review.delivery_number || review.delivery_label) && (
             <p className="delivery-review-label">
               Delivery #{review.delivery_number || 1}{review.delivery_label ? ` · ${review.delivery_label}` : ""}
             </p>
           )}
-          {(review.camera_id === "youtube" || review.camera_id === "upload") && (
+          {sourceRange && (
             <p className="delivery-review-label" style={{ marginTop: -4 }}>
-              Source range: {displayTimestamp(review.source_start_sec)} – {displayTimestamp(review.source_end_sec)}
+              Source range: {displayTimestamp(Number(review.source_start_sec))} – {displayTimestamp(Number(review.source_end_sec))}
             </p>
           )}
 
-          <div
-            className={`review-video-pair ${predictedVideoSrc ? "has-prediction" : ""}`}
-          >
-            <div ref={rawPaneRef} className={`review-video-pane ${fullscreenFallback && fullscreenPane === "raw" ? "is-fullscreen-fallback" : ""}`}>
-              <div className="review-video-pane-heading">
-                <div className="micro">RAW EXTRACTED CLIP</div>
-                  <button type="button" className="btn" onClick={() => handleFullscreen(rawPaneRef, "raw")} disabled={!videoSrc}>
-                  {fullscreenPane === "raw" ? "EXIT FULLSCREEN" : "FULLSCREEN RAW"}
-                </button>
-              </div>
-              {videoSrc ? (
+          <div ref={paneRef} className="review-video-pane">
+            <div className="review-video-pane-heading">
+              <span className="micro">EXTRACTED CLIP</span>
+              <button type="button" className="btn" onClick={toggleFullscreen} disabled={!videoSrc}>
+                Fullscreen
+              </button>
+            </div>
+            {videoSrc ? (
               <>
-              <video
-                ref={videoElRef}
-                src={videoSrc}
-                playsInline
-                controls={false}
-                onPlay={() => {
-                  setIsPlaying(true);
-                  if (predictedVideoRef.current?.paused) predictedVideoRef.current.play().catch(() => {});
-                }}
-                onPause={() => {
-                  setIsPlaying(false);
-                  if (predictedVideoRef.current && !predictedVideoRef.current.paused) predictedVideoRef.current.pause();
-                }}
-                onLoadedMetadata={(event) => {
-                  const mediaDuration = event.currentTarget.duration;
-                  const requestedStart = review.clip_start_sec || 0;
-                  // Wall-clock recording time can drift from the encoded media timeline.
-                  // Keep the requested review window inside the playable file.
-                  const start = Number.isFinite(mediaDuration)
-                    ? Math.max(0, Math.min(requestedStart, mediaDuration - review.duration_sec))
-                    : requestedStart;
-                  const end = Number.isFinite(mediaDuration)
-                    ? Math.min(mediaDuration, start + review.duration_sec)
-                    : start + review.duration_sec;
-                  setClipWindow({ start, end });
-                  event.currentTarget.currentTime = start;
-                  if (predictedVideoRef.current) predictedVideoRef.current.currentTime = start;
-                  setPlayhead(0);
-                }}
-                onError={() => setStatusMsg("This clip could not be decoded fully. Re-extract the range or choose a different recording.")}
-                onTimeUpdate={(event) => {
-                  const { start: startAt, end: endAt } = clipWindow;
-                  if (event.currentTarget.currentTime < startAt) {
-                    event.currentTarget.currentTime = startAt;
-                  }
-                  if (predictedVideoRef.current && Math.abs(predictedVideoRef.current.currentTime - event.currentTarget.currentTime) > 0.15) {
-                    predictedVideoRef.current.currentTime = event.currentTarget.currentTime;
-                  }
-                  setPlayhead(Math.min(endAt, event.currentTarget.currentTime) - startAt);
-                  if (event.currentTarget.currentTime >= endAt) {
-                    event.currentTarget.pause();
-                    predictedVideoRef.current?.pause();
-                  }
-                }}
-                style={{
-                  width: "100%",
-                  maxHeight: 420,
-                  background: "#0e1310",
-                  display: "block",
-                }}
-              />
-              {videoSrc && (
-                <div className="clip-timeline fullscreen-clip-timeline">
-                  <input aria-label="Seek within selected delivery clip" type="range" min={0} max={Math.max(0.1, clipWindow.end - clipWindow.start)} step="0.1" value={Math.min(clipWindow.end - clipWindow.start, Math.max(0, playhead))} onChange={(event) => {
-                    const offset = Number(event.target.value);
-                    setPlayhead(offset);
-                    if (videoElRef.current) videoElRef.current.currentTime = clipWindow.start + offset;
-                  }} />
-                  <span>{Math.floor(playhead)}s / {Math.floor(clipWindow.end - clipWindow.start)}s</span>
+                <div className="review-video-frame">
+                  <video
+                    ref={videoRef}
+                    src={videoSrc}
+                    controls
+                    preload="auto"
+                    playsInline
+                    onPlay={() => setIsPlaying(true)}
+                    onPause={() => setIsPlaying(false)}
+                    onLoadedMetadata={(event) => {
+                      const mediaDuration = event.currentTarget.duration;
+                      setDuration(Number.isFinite(mediaDuration) ? mediaDuration : Number(review.duration_sec) || 0);
+                    }}
+                    onTimeUpdate={(event) => setPlayhead(event.currentTarget.currentTime)}
+                    onError={() => setStatusMsg("This extracted clip could not be decoded. Please extract the range again.")}
+                    style={{ width: "100%", height: "100%", objectFit: "contain", background: "#0e1310", display: "block" }}
+                  />
                 </div>
-              )}
-              <div className="review-playback-controls">
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  <button type="button" className="btn" onClick={handleTogglePlay} disabled={!videoSrc}>{isPlaying ? "Pause" : "Play"}</button>
-                  <button type="button" className="btn" onClick={handleReplay} disabled={!videoSrc}>Replay</button>
+                <div className="clip-timeline">
+                  <input
+                    aria-label="Seek through extracted clip"
+                    type="range"
+                    min={0}
+                    max={Math.max(0.1, duration)}
+                    step={0.05}
+                    value={Math.min(duration, playhead)}
+                    onChange={(event) => {
+                      const time = Number(event.target.value);
+                      setPlayhead(time);
+                      if (videoRef.current) videoRef.current.currentTime = time;
+                    }}
+                  />
+                  <span>{displayTimestamp(playhead)} / {displayTimestamp(duration)}</span>
                 </div>
-                <div style={{ display: "flex", gap: 6 }}>
-                  {[0.25, 0.5, 1.0].map((rate) => <button key={rate} type="button" className={`btn ${speed === rate ? "btn-primary" : ""}`} onClick={() => setSpeed(rate)} disabled={!videoSrc}>{rate}x</button>)}
+                <div className="review-playback-controls">
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button type="button" className="btn" onClick={togglePlayback}>
+                      {isPlaying ? "Pause" : "Play"}
+                    </button>
+                    <button type="button" className="btn" onClick={replay}>Replay</button>
+                  </div>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    {[0.25, 0.5, 1].map((rate) => (
+                      <button
+                        key={rate}
+                        type="button"
+                        className={`btn ${speed === rate ? "btn-primary" : ""}`}
+                        onClick={() => setSpeed(rate)}
+                      >
+                        {rate}x
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
               </>
             ) : (
-              <div
-                style={{
-                  padding: 32,
-                  textAlign: "center",
-                  fontSize: 13,
-                  color: "#cfd8d3",
-                }}
-              >
-                No raw clip is available for this review.
-              </div>
-            )}
-            </div>
-            {predictedVideoSrc && (
-              <div ref={predictedPaneRef} className={`review-video-pane ${fullscreenFallback && fullscreenPane === "predicted" ? "is-fullscreen-fallback" : ""}`}>
-                <div className="review-video-pane-heading">
-                  <div className="micro">MODEL DETECTIONS / TRACK TRAIL</div>
-                  <button type="button" className="btn" onClick={() => handleFullscreen(predictedPaneRef, "predicted")}>
-                    {fullscreenPane === "predicted" ? "EXIT FULLSCREEN" : "FULLSCREEN MODEL"}
-                  </button>
-                </div>
-                <video
-                  ref={predictedVideoRef}
-                  src={predictedVideoSrc}
-                  playsInline
-                  muted
-                  controls
-                  controlsList="nodownload nofullscreen"
-                  onPlay={() => {
-                    if (videoElRef.current?.paused) videoElRef.current.play().catch(() => {});
-                  }}
-                  onPause={() => {
-                    if (videoElRef.current && !videoElRef.current.paused) videoElRef.current.pause();
-                  }}
-                  onTimeUpdate={(event) => {
-                    const raw = videoElRef.current;
-                    if (raw && Math.abs(raw.currentTime - event.currentTarget.currentTime) > 0.15) {
-                      raw.currentTime = event.currentTarget.currentTime;
-                    }
-                  }}
-                  onLoadedMetadata={(event) => {
-                    if (videoElRef.current) event.currentTarget.currentTime = videoElRef.current.currentTime;
-                    event.currentTarget.playbackRate = speed;
-                  }}
-                  style={{ width: "100%", maxHeight: 420, aspectRatio: "16 / 9", background: "#0e1310", display: "block" }}
-                />
-              </div>
+              <p className="review-status">No extracted clip is available for this review.</p>
             )}
           </div>
-
         </section>
 
-        <aside style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          <div className="card ai-card" data-reveal="rise"><h2 style={{ fontSize: 16 }}>Clip ready for review</h2><p>Model processing is not connected in this frontend package. Review the extracted clip and record the umpire call manually.</p></div>
+        <aside className="card decision-card manual-decision-card" data-reveal="rise">
+          <div className="suggestion-card">
+            <div className="suggestion-card-heading">
+              <span className="micro">DEMO AI SUGGESTION</span>
+              <span className="suggestion-badge">HARDCODED</span>
+            </div>
+            <strong className={`call-tone ${aiSuggestion.toLowerCase()}`}>{callLabel(aiSuggestion)}</strong>
+            <p>This placeholder follows the selected review type. No model is running.</p>
+          </div>
+          <h2>Finalize umpire review</h2>
+          <p>Choose whether to accept the suggestion or make your own call.</p>
+          <form onSubmit={handleConfirmDecision}>
+            <div className="choice-grid decision-choice-grid" role="group" aria-label="Umpire decision">
+              <button
+                type="button"
+                className={`choice-box ${decisionMode === "USE_SUGGESTION" ? "active" : ""}`}
+                aria-pressed={decisionMode === "USE_SUGGESTION"}
+                onClick={() => { setDecisionMode("USE_SUGGESTION"); setStatusMsg(""); }}
+                disabled={isSaving || isFinalized}
+              >
+                <strong>Use suggestion</strong>
+                <div>Accept {callLabel(aiSuggestion)}</div>
+              </button>
+              <button
+                type="button"
+                className={`choice-box ${decisionMode === "OVERRIDE_SUGGESTION" ? "active" : ""}`}
+                aria-pressed={decisionMode === "OVERRIDE_SUGGESTION"}
+                onClick={() => { setDecisionMode("OVERRIDE_SUGGESTION"); setStatusMsg(""); }}
+                disabled={isSaving || isFinalized}
+              >
+                <strong>Override</strong>
+                <div>Enter the umpire's call</div>
+              </button>
+            </div>
 
-          <form className="card decision-card" onSubmit={handleConfirmDecision} data-reveal="rise">
-            <h2 style={{ fontSize: 16, marginBottom: 4 }}>
-              Final Umpire Decision
-            </h2>
-            <p
-              style={{
-                fontSize: 12,
-                color: "var(--text-muted)",
-                marginBottom: 12,
-              }}
-            >
-              Confirm, override, or mark inconclusive to save decision & clip
-              for training.
-            </p>
-
-            <button
-              type="button"
-              className={`choice-box ${
-                decisionMode === "USE_AI" ? "active" : ""
-              }`}
-              style={{ marginBottom: 8 }}
-              onClick={() => setDecisionMode("USE_AI")}
-            >
-              <strong>Leave Inconclusive</strong>
-              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                Call: {review.ai_suggestion}
-              </div>
-            </button>
-
-            <button
-              type="button"
-              className={`choice-box ${
-                decisionMode === "OVERRIDE_AI" ? "active" : ""
-              }`}
-              style={{ marginBottom: 8 }}
-              onClick={() => setDecisionMode("OVERRIDE_AI")}
-            >
-              <strong>Record Umpire Call</strong>
-              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                Choose human call manually
-              </div>
-            </button>
-
-            {decisionMode === "OVERRIDE_AI" && (
-              <div style={{ marginBottom: 10 }}>
+            {decisionMode === "OVERRIDE_SUGGESTION" && (
+              <>
+                <label className="field-label" htmlFor="final-call">Umpire's final call</label>
                 <select
+                  id="final-call"
                   className="select"
-                  data-lenis-prevent
-                  value={overrideCall}
-                  onChange={(e) => setOverrideCall(e.target.value)}
+                  value={manualCall}
+                  onChange={(event) => setManualCall(event.target.value)}
+                  required
+                  disabled={isSaving || isFinalized}
                 >
-                  <option value="FAIR_DELIVERY">Fair Delivery</option>
-                  <option value="WIDE_BALL">Wide Ball</option>
-                  <option value="NO_BALL">No Ball</option>
+                  <option value="" disabled>Choose a call</option>
+                  <option value="FAIR_DELIVERY">Fair delivery</option>
+                  <option value="WIDE_BALL">Wide ball</option>
+                  <option value="NO_BALL">No ball</option>
                 </select>
-              </div>
+              </>
             )}
 
-            <button
-              type="button"
-              className={`choice-box ${
-                decisionMode === "INCONCLUSIVE" ? "active" : ""
-              }`}
-              style={{ marginBottom: 10 }}
-              onClick={() => setDecisionMode("INCONCLUSIVE")}
-            >
-              <strong>Mark Inconclusive</strong>
-              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                Insufficient evidence (excluded from training set)
-              </div>
-            </button>
-
-            <input
-              className="input"
-              style={{ marginBottom: 10 }}
-              placeholder="Optional umpire / training note..."
+            <label className="field-label" htmlFor="decision-notes" style={{ marginTop: 16 }}>
+              Notes (optional)
+            </label>
+            <textarea
+              id="decision-notes"
+              className="textarea"
+              rows={4}
+              maxLength={1000}
+              placeholder="Add a note about this call"
               value={notes}
-              onChange={(e) => setNotes(e.target.value)}
+              onChange={(event) => setNotes(event.target.value)}
+              disabled={isSaving || isFinalized}
             />
 
-            <div className="micro final-call-preview">FINAL CALL / <strong className={`call-tone ${finalCall.toLowerCase()}`}>{finalCall}</strong></div>
-
-            <button
-              type="submit"
-              className="btn btn-primary"
-              style={{ width: "100%", padding: 11 }}
-            >
-              Confirm & Log Decision
-            </button>
-
-            {statusMsg && (
-              <p
-                style={{
-                  marginTop: 10,
-                  fontSize: 12,
-                  color: "var(--accent-green)",
-                  fontWeight: 600,
-                }}
-              >
-                {statusMsg}
-              </p>
+            {finalCall && (
+              <div className="micro final-call-preview">
+                FINAL CALL / <strong className={`call-tone ${finalCall.toLowerCase()}`}>{callLabel(finalCall)}</strong>
+              </div>
             )}
+            <button type="submit" className="btn btn-primary" style={{ width: "100%", padding: 11 }} disabled={!finalCall || isSaving || isFinalized}>
+              {isFinalized ? "Review Finalized" : isSaving ? "Finalizing..." : "Finalize Review"}
+            </button>
           </form>
+          {statusMsg && <p className="review-status" role="status">{statusMsg}</p>}
         </aside>
       </main>
     </div>
